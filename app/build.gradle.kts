@@ -14,8 +14,11 @@ android {
         applicationId = "com.arc.app"
         minSdk = 26          // java.time + VibrationEffect + TYPE_ACCESSIBILITY_OVERLAY everywhere
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI run number = build number, so every downloaded APK installs over the last one and
+        // the dashboard footer shows which build you're on.
+        val build = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull() ?: 1
+        versionCode = build
+        versionName = "0.2.$build"
     }
 
     signingConfigs {

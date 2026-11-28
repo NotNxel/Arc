@@ -30,9 +30,46 @@ internal object BlockPolicy {
 
     fun surfaceKey(target: TargetApp, surface: Surface) = "surface:${target.packageName}:${surface.storageKey}"
 
-    fun plan(scan: TargetScan, settings: ArcSettings, usage: DailyUsage, peek: PeekLedger): List<OverlaySpec> {
+    const val BADGE_KEY = "badge:emergency"
+
+    /**
+     * Applies user choices that change what a detection *means*: with "Allow Reels sent in
+     * chats" on, a Reel opened from a DM is treated as part of DMs.
+     */
+    fun effective(detection: Detection, settings: ArcSettings): Detection =
+        if (detection.primary == Surface.SHORT_VIDEO && detection.sharedInMessages && settings.allowReelsFromChats) {
+            detection.copy(primary = Surface.MESSAGES)
+        } else {
+            detection
+        }
+
+    fun plan(
+        scan: TargetScan,
+        settings: ArcSettings,
+        usage: DailyUsage,
+        peek: PeekLedger,
+        nowWall: Long,
+        badgeBounds: Rect,
+    ): List<OverlaySpec> {
         val target = scan.target
-        val det = scan.detection
+        val det = effective(scan.detection, settings)
+
+        // 0. Emergency pass: nothing is blocked, just a small countdown pill.
+        if (settings.emergency.isActive(nowWall)) {
+            return listOf(
+                OverlaySpec(
+                    key = BADGE_KEY,
+                    kind = OverlayKind.BADGE,
+                    surface = Surface.FULL_APP,
+                    bounds = Rect(badgeBounds),
+                    title = "EMERGENCY",
+                    reason = "",
+                    exit = ExitAction.NONE,
+                    fullBleed = false,
+                    windowId = scan.windowId,
+                ),
+            )
+        }
 
         fun status(surface: Surface): BlockStatus {
             val key = target.key(surface)

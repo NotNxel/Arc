@@ -17,12 +17,15 @@ import com.arc.app.engine.instagram.InstagramIds as Ids
  * Everything runs inside one activity window, so surfaces are told apart by which resource ids
  * are visible together, not by activity name. Two consequences shape the rules below:
  *
- *  1. Full-screen fragments (Stories, a Reel opened from the feed, a DM thread) are drawn *over*
- *     the feed, and Android does not report occlusion, so feed nodes can still look visible.
- *     Hence a strict priority order, and in-feed Reels are only considered when no full-screen
- *     surface matched.
+ *  1. Full-screen fragments (Stories, a Reel opened from the feed or a chat, a DM thread) are
+ *     drawn *over* the feed, and Android does not report occlusion, so feed nodes can still look
+ *     visible. Hence a strict priority order, and in-feed Reels are only considered when no
+ *     full-screen surface matched.
  *  2. The bottom tab bar can likewise linger underneath a full-screen fragment. The card is
  *     only stopped above the tab bar when the surface *is* a tab (Reels tab, DM inbox tab).
+ *
+ * Cost matters: every lookup is an IPC that runs on Instagram's UI thread, so a full [detect]
+ * runs rarely, [probe] (4 lookups) on content changes and [track] (1 lookup) while scrolling.
  */
 class InstagramRuleEngine : TargetAppRuleEngine {
 
@@ -35,30 +38,30 @@ class InstagramRuleEngine : TargetAppRuleEngine {
         // 1. Bottom navigation ------------------------------------------------------------------
         val tabBar = q.first(Ids.TAB_BAR)?.let(q::boundsOf)
         val navTop = tabBar?.top?.takeIf { it > safe.centerY() && it <= safe.bottom }
-        val selectedTab = Ids.TABS.firstOrNull { id -> q.all(id).any(q::isSelectedish) }
+        // Cheap pass first (isSelected is a local field); only then look at children (IPC).
+        val selectedTab = Ids.TABS.firstOrNull { id -> q.all(id).any { it.isSelected } }
+            ?: Ids.TABS.firstOrNull { id -> q.all(id).any(q::isSelectedish) }
             ?: if (Ids.TABS.none(q::has)) selectedTabByLabel(q, safe) else null
 
         // 2. Full-screen surfaces, highest priority first ----------------------------------------
         val stories = isStoriesViewer(q)
         val clipsShell = !stories && q.hasAny(Ids.CLIPS_SHELL)
-        val dmReelPlayer = clipsShell &&
+        val sharedReel = clipsShell &&
             q.hasAny(Ids.DM_REEL_PLAYER_MARKERS) && !q.has(Ids.SUGGESTED_TITLE)
-        val reelsViewer = clipsShell && !dmReelPlayer
         val reelsTab = selectedTab == Ids.TAB_REELS
-        val dmThread = !stories && !reelsViewer && (q.hasAny(Ids.DM_THREAD) || composerHintMatches(q))
-        val dmInbox = !stories && !reelsViewer && (selectedTab == Ids.TAB_DIRECT || q.hasAny(Ids.DM_INBOX))
+        val dmThread = !stories && !clipsShell && (q.hasAny(Ids.DM_THREAD) || composerHintMatches(q))
+        val dmInbox = !stories && !clipsShell && (selectedTab == Ids.TAB_DIRECT || q.hasAny(Ids.DM_INBOX))
 
         val primary: Surface? = when {
             stories -> Surface.STORIES
-            dmReelPlayer -> Surface.MESSAGES
-            reelsViewer || reelsTab -> Surface.SHORT_VIDEO
+            clipsShell || reelsTab -> Surface.SHORT_VIDEO
             dmThread || dmInbox -> Surface.MESSAGES
             else -> null
         }
 
         val anchoredAboveNav = navTop != null && when (primary) {
-            Surface.SHORT_VIDEO -> reelsTab
-            Surface.MESSAGES -> selectedTab == Ids.TAB_DIRECT && !dmThread && !dmReelPlayer
+            Surface.SHORT_VIDEO -> reelsTab && !sharedReel
+            Surface.MESSAGES -> selectedTab == Ids.TAB_DIRECT && !dmThread
             else -> false
         }
         val cover = primary?.let {
@@ -67,7 +70,8 @@ class InstagramRuleEngine : TargetAppRuleEngine {
 
         // 3. In-feed Reels ------------------------------------------------------------------------
         val viewport = Rect(safe.left, safe.top, safe.right, navTop ?: safe.bottom)
-        val inline = if (primary == null) inlineReels(q, window, viewport) else emptyList()
+        val mediaIds = if (primary == null) Ids.FEED_REEL_MEDIA.filter(q::has) else emptyList()
+        val inline = if (primary == null) inlineReels(q, window, viewport, mediaIds) else emptyList()
 
         return Detection(
             primary = primary,
@@ -80,31 +84,43 @@ class InstagramRuleEngine : TargetAppRuleEngine {
                 append(" tab=").append(selectedTab ?: "-")
                 append(" nav=").append(navTop ?: "-")
                 if (stories) append(" stories")
-                if (reelsViewer) append(" clips")
-                if (dmReelPlayer) append(" dmReel")
+                if (clipsShell) append(" clips")
+                if (sharedReel) append(" fromChat")
                 if (dmThread) append(" dmThread")
                 if (dmInbox) append(" dmInbox")
                 append(" inline=").append(inline.size)
             },
+            sharedInMessages = sharedReel,
+            signature = signatureOf(q),
             feedViewport = viewport,
+            trackIds = mediaIds,
         )
     }
 
-    /** While scrolling, only the moving pieces are re-measured (2–3 lookups instead of ~25). */
-    override fun track(window: WindowContext, previous: Detection): Detection {
+    /** While scrolling, only the moving pieces are re-measured. */
+    override fun track(window: WindowContext, previous: Detection, includeContent: Boolean): Detection {
         val viewport = previous.feedViewport ?: return detect(window)
         val q = NodeQuery(window.root, target.packageName)
         return when (previous.primary) {
-            null -> previous.copy(
-                inline = inlineReels(q, window, viewport),
-                contentKeys = contentKeys(q, null),
-            )
-            Surface.SHORT_VIDEO -> previous.copy(contentKeys = contentKeys(q, Surface.SHORT_VIDEO))
+            null -> {
+                val ids = previous.trackIds.ifEmpty { listOf(Ids.FEED_REEL_MEDIA.first()) }
+                previous.copy(
+                    inline = inlineReels(q, window, viewport, ids),
+                    contentKeys = if (includeContent) contentKeys(q, null) else previous.contentKeys,
+                )
+            }
+            Surface.SHORT_VIDEO ->
+                if (includeContent) previous.copy(contentKeys = contentKeys(q, Surface.SHORT_VIDEO)) else previous
             else -> previous
         }
     }
 
+    override fun probe(window: WindowContext): String = signatureOf(NodeQuery(window.root, target.packageName))
+
     // ---- rules --------------------------------------------------------------------------------
+
+    private fun signatureOf(q: NodeQuery): String =
+        Ids.PROBE.joinToString(separator = "") { if (q.has(it)) "1" else "0" }
 
     private fun isStoriesViewer(q: NodeQuery): Boolean =
         q.hasAny(Ids.STORY_VIEWER_ROOTS) ||
@@ -141,10 +157,11 @@ class InstagramRuleEngine : TargetAppRuleEngine {
      * usually sits inside `video_container`; nested duplicates are dropped by keeping only the
      * outermost rectangle.
      */
-    private fun inlineReels(q: NodeQuery, window: WindowContext, viewport: Rect): List<InlineRegion> {
+    private fun inlineReels(q: NodeQuery, window: WindowContext, viewport: Rect, ids: List<String>): List<InlineRegion> {
+        if (ids.isEmpty()) return emptyList()
         val minSide = window.dp(MIN_INLINE_DP)
         val candidates = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
-        for (id in Ids.FEED_REEL_MEDIA) {
+        for (id in ids) {
             for (node in q.all(id)) {
                 val r = Rect(q.boundsOf(node))
                 if (!r.intersect(viewport)) continue

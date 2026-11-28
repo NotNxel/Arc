@@ -8,7 +8,10 @@
     * typeWindowsChanged + flagRetrieveInteractiveWindows let ARC resolve the *focused* app
       window, ignoring the keyboard, the notification shade and its own overlays.
     * flagReportViewIds exposes Instagram's resource-id names (clips_tab, reel_viewer_root...).
-      flagIncludeNotImportantViews exposes bare containers such as video_container.
+      flagIncludeNotImportantViews is deliberately NOT set: it made every lookup walk
+      Instagram's whole view tree on its UI thread, which is what made scrolling stutter.
+    * notificationTimeout 100ms: Android throttles scroll events to ~100ms anyway, and this
+      coalesces the constant content-change events a playing video produces.
     * canTakeScreenshot is used only by the optional "Frosted Blur" module on Android 14+: it
       samples a tiny, blurred crop of the Instagram window as the card's backdrop. Nothing is
       stored or transmitted.
@@ -18,11 +21,11 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"
     android:isAccessibilityTool="false"
-    android:notificationTimeout="32"
+    android:notificationTimeout="100"
     android:settingsActivity="com.arc.app.MainActivity"
     tools:ignore="UnusedAttribute" />

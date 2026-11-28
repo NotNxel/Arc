@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -75,7 +76,7 @@ fun DotMatrixClock(
     val colonLit = (now / 1_000L) % 2L == 0L
     val cols = remember { DotFont.columns("00:00") }
 
-    Canvas(modifier.aspectRatio(cols.toFloat() / DotFont.ROWS)) {
+    Canvas(modifier.aspectRatio(cols.toFloat() / DotFont.ROWS).graphicsLayer()) {
         val p = size.width / cols
         val d = p * 0.72f
         val lit = ArrayList<Offset>(80)

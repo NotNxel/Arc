@@ -6,11 +6,13 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.arc.app.core.model.ArcSettings
 import com.arc.app.core.model.DailyUsage
+import com.arc.app.core.model.EmergencyPass
 import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.PolicyKey
@@ -57,6 +59,52 @@ class ArcRepository(context: Context) {
         }
     }
 
+    /** Sets the user's own daily limit and selects it. */
+    suspend fun setCustomMinutes(key: PolicyKey, minutes: Int) {
+        val clamped = minutes.coerceIn(SurfacePolicy.MIN_CUSTOM_MINUTES, SurfacePolicy.MAX_CUSTOM_MINUTES)
+        store.edit { p ->
+            p[customKey(key)] = clamped
+            p[modeKey(key)] = LimitMode.CUSTOM.storageKey
+            p[lastActiveKey(key)] = LimitMode.CUSTOM.storageKey
+        }
+    }
+
+    suspend fun setAllowReelsFromChats(allowed: Boolean) {
+        store.edit { it[KEY_REELS_FROM_CHATS] = allowed }
+    }
+
+    suspend fun updateEmergencyConfig(enabled: Boolean? = null, minutes: Int? = null, usesPerDay: Int? = null) {
+        store.edit { p ->
+            enabled?.let { p[KEY_EMERGENCY_ON] = it }
+            minutes?.let { p[KEY_EMERGENCY_MIN] = it.coerceIn(EmergencyPass.MIN_MINUTES, EmergencyPass.MAX_MINUTES) }
+            usesPerDay?.let { p[KEY_EMERGENCY_USES] = it.coerceAtLeast(0) }
+            if (enabled == false) p[KEY_EMERGENCY_UNTIL] = 0L
+        }
+    }
+
+    /**
+     * Starts an emergency pass if one is allowed right now. Atomic, so the card and the
+     * dashboard can't double-spend a pass. Returns true if a pass started.
+     */
+    suspend fun startEmergency(nowWall: Long = System.currentTimeMillis()): Boolean {
+        var started = false
+        store.edit { p ->
+            val pass = readEmergency(p)
+            val today = LocalDay.today()
+            if (!pass.canStart(today, nowWall)) return@edit
+            val usedToday = if (pass.usedDay == today) pass.usedCount else 0
+            p[KEY_EMERGENCY_UNTIL] = nowWall + pass.minutes * 60_000L
+            p[KEY_EMERGENCY_DAY] = today
+            p[KEY_EMERGENCY_COUNT] = usedToday + 1
+            started = true
+        }
+        return started
+    }
+
+    suspend fun endEmergency() {
+        store.edit { it[KEY_EMERGENCY_UNTIL] = 0L }
+    }
+
     /** Switch semantics: ON restores the last real limit, OFF parks it. */
     suspend fun setEnabled(key: PolicyKey, enabled: Boolean) {
         store.edit { p ->
@@ -71,6 +119,7 @@ class ArcRepository(context: Context) {
             p[KEY_TELEMETRY] = next.sessionTelemetry
             p[KEY_PEEK] = next.holdToPeek
             p[KEY_FROST] = next.frostedGlass
+            p[KEY_SILENCE] = next.silenceMedia
         }
     }
 
@@ -92,14 +141,33 @@ class ArcRepository(context: Context) {
                 key to readPolicy(p, key)
             }
         }.toMap()
-        return ArcSettings(policies = policies, modules = readModules(p))
+        return ArcSettings(
+            policies = policies,
+            modules = readModules(p),
+            emergency = readEmergency(p),
+            allowReelsFromChats = p[KEY_REELS_FROM_CHATS] ?: false,
+        )
+    }
+
+    private fun readEmergency(p: Preferences): EmergencyPass {
+        val d = EmergencyPass()
+        return EmergencyPass(
+            enabled = p[KEY_EMERGENCY_ON] ?: d.enabled,
+            minutes = p[KEY_EMERGENCY_MIN] ?: d.minutes,
+            usesPerDay = p[KEY_EMERGENCY_USES] ?: d.usesPerDay,
+            activeUntil = p[KEY_EMERGENCY_UNTIL] ?: 0L,
+            usedDay = p[KEY_EMERGENCY_DAY] ?: 0L,
+            usedCount = p[KEY_EMERGENCY_COUNT] ?: 0,
+        )
     }
 
     private fun readPolicy(p: Preferences, key: PolicyKey): SurfacePolicy {
         val fallback = TargetCatalog.defaultPolicy(key)
         val mode = LimitMode.fromKey(p[modeKey(key)]) ?: fallback.mode
         val last = LimitMode.fromKey(p[lastActiveKey(key)])?.takeIf { it.isActive } ?: fallback.lastActiveMode
-        return SurfacePolicy(mode = mode, lastActiveMode = last)
+        val custom = (p[customKey(key)] ?: fallback.customMinutes)
+            .coerceIn(SurfacePolicy.MIN_CUSTOM_MINUTES, SurfacePolicy.MAX_CUSTOM_MINUTES)
+        return SurfacePolicy(mode = mode, lastActiveMode = last, customMinutes = custom)
     }
 
     private fun readModules(p: Preferences): OverlayModules {
@@ -108,6 +176,7 @@ class ArcRepository(context: Context) {
             sessionTelemetry = p[KEY_TELEMETRY] ?: d.sessionTelemetry,
             holdToPeek = p[KEY_PEEK] ?: d.holdToPeek,
             frostedGlass = p[KEY_FROST] ?: d.frostedGlass,
+            silenceMedia = p[KEY_SILENCE] ?: d.silenceMedia,
         )
     }
 
@@ -128,9 +197,18 @@ class ArcRepository(context: Context) {
         private val KEY_TELEMETRY = booleanPreferencesKey("module.telemetry")
         private val KEY_PEEK = booleanPreferencesKey("module.peek")
         private val KEY_FROST = booleanPreferencesKey("module.frost")
+        private val KEY_SILENCE = booleanPreferencesKey("module.silence")
+        private val KEY_REELS_FROM_CHATS = booleanPreferencesKey("reels_from_chats")
+        private val KEY_EMERGENCY_ON = booleanPreferencesKey("emergency.enabled")
+        private val KEY_EMERGENCY_MIN = intPreferencesKey("emergency.minutes")
+        private val KEY_EMERGENCY_USES = intPreferencesKey("emergency.uses_per_day")
+        private val KEY_EMERGENCY_UNTIL = longPreferencesKey("emergency.active_until")
+        private val KEY_EMERGENCY_DAY = longPreferencesKey("emergency.used_day")
+        private val KEY_EMERGENCY_COUNT = intPreferencesKey("emergency.used_count")
 
         private fun modeKey(key: PolicyKey) = stringPreferencesKey("policy.${key.storageId}")
         private fun lastActiveKey(key: PolicyKey) = stringPreferencesKey("policy_last.${key.storageId}")
+        private fun customKey(key: PolicyKey) = intPreferencesKey("policy_custom.${key.storageId}")
         private fun usageKey(key: PolicyKey) = longPreferencesKey("$USAGE_PREFIX${key.storageId}")
 
         /** Midnight reset: usage recorded on another day counts as zero today. */

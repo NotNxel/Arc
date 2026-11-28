@@ -47,6 +47,8 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         resumes,
     ) { enabled, running, _ -> Triple(enabled, running, environmentChecks()) }
 
+    private data class EnvChecks(val installed: Boolean, val audio: Boolean, val bubble: Boolean)
+
     val state: StateFlow<AppState> = combine(
         repo.settings,
         usageToday,
@@ -58,9 +60,10 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
             usage = usage,
             serviceEnabled = enabled,
             serviceRunning = running,
-            targetInstalled = checks.first,
-            audioCaptureGranted = checks.second,
+            targetInstalled = checks.installed,
+            audioCaptureGranted = checks.audio,
             telemetry = telemetry,
+            shortcutBubbleOn = checks.bubble,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AppState())
 
@@ -79,7 +82,27 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { repo.updateModules(transform) }
     }
 
-    private fun environmentChecks(): Pair<Boolean, Boolean> {
+    fun setCustomMinutes(key: PolicyKey, minutes: Int) {
+        viewModelScope.launch { repo.setCustomMinutes(key, minutes) }
+    }
+
+    fun setAllowReelsFromChats(allowed: Boolean) {
+        viewModelScope.launch { repo.setAllowReelsFromChats(allowed) }
+    }
+
+    fun setEmergency(enabled: Boolean? = null, minutes: Int? = null, usesPerDay: Int? = null) {
+        viewModelScope.launch { repo.updateEmergencyConfig(enabled, minutes, usesPerDay) }
+    }
+
+    fun startEmergency() {
+        viewModelScope.launch { repo.startEmergency() }
+    }
+
+    fun endEmergency() {
+        viewModelScope.launch { repo.endEmergency() }
+    }
+
+    private fun environmentChecks(): EnvChecks {
         val app = getApplication<Application>()
         val installed = try {
             if (Build.VERSION.SDK_INT >= 33) {
@@ -92,6 +115,10 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         } catch (_: PackageManager.NameNotFoundException) {
             false
         }
-        return installed to graph.audio.hasCaptureGrant()
+        return EnvChecks(
+            installed = installed,
+            audio = graph.audio.hasCaptureGrant(),
+            bubble = AccessibilityStatus.isShortcutButtonOn(app),
+        )
     }
 }

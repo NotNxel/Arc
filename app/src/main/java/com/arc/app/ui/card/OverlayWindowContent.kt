@@ -17,6 +17,11 @@ import com.arc.app.overlay.OverlayWindowState
 @Composable
 fun OverlayWindowContent(state: OverlayWindowState, env: OverlayEnvironment) {
     val spec by state.spec.collectAsState()
+    val emergency by env.emergency.collectAsState()
+    if (spec.kind == OverlayKind.BADGE) {
+        EmergencyBadge(activeUntil = emergency.activeUntil, modifier = Modifier.fillMaxSize())
+        return
+    }
     val frost by state.frost.collectAsState()
     val modules by env.modules.collectAsState()
     val telemetry by env.telemetry.collectAsState()
@@ -44,6 +49,8 @@ fun OverlayWindowContent(state: OverlayWindowState, env: OverlayEnvironment) {
         inset = if (inline) 6.dp else 10.dp,
         cornerRadius = if (inline) 14.dp else 28.dp,
         reserveBottom = if (inline && modules.holdToPeek) 72.dp else 0.dp,
+        emergency = emergency,
+        onEmergency = env.onEmergency,
     )
 }
 

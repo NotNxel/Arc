@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,7 +40,10 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.arc.app.ArcGraph
+import com.arc.app.BuildConfig
 import com.arc.app.core.model.AppState
+import com.arc.app.core.model.EmergencyPass
+import com.arc.app.core.model.Surface
 import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.SurfacePolicy
@@ -50,6 +55,7 @@ import com.arc.app.ui.dotmatrix.DotMatrixText
 import com.arc.app.ui.dotmatrix.DotProgress
 import com.arc.app.ui.theme.ArcColors
 import com.arc.app.ui.theme.ArcType
+import kotlinx.coroutines.delay
 
 @Composable
 fun DashboardScreen(vm: DashboardViewModel = viewModel()) {
@@ -76,6 +82,16 @@ fun DashboardScreen(vm: DashboardViewModel = viewModel()) {
                 onOpenSettings = { context.startActivity(AccessibilityStatus.settingsIntent()) },
                 onOpenAppInfo = { context.startActivity(AccessibilityStatus.appDetailsIntent(context)) },
             )
+            if (state.serviceEnabled && state.shortcutBubbleOn) {
+                Spacer(Modifier.height(10.dp))
+                BannerLine(
+                    shape = RoundedCornerShape(18.dp),
+                    title = "FLOATING ARC BUTTON ON SCREEN?",
+                    body = "That's Android's accessibility shortcut, not ARC. Tap here, open ARC Focus Shield " +
+                        "and turn off \"ARC Focus Shield shortcut\". ARC keeps working.",
+                    onClick = { context.startActivity(AccessibilityStatus.settingsIntent()) },
+                )
+            }
         }
         item {
             SectionLabel("LIVE PREVIEW")
@@ -90,8 +106,31 @@ fun DashboardScreen(vm: DashboardViewModel = viewModel()) {
                 usedMillis = state.usage.used(key),
                 onEnabled = { vm.setEnabled(key, it) },
                 onMode = { vm.setMode(key, it) },
-            )
+                onCustomMinutes = { vm.setCustomMinutes(key, it) },
+            ) {
+                if (spec.surface == Surface.SHORT_VIDEO) {
+                    Spacer(Modifier.height(14.dp))
+                    ToggleLine(
+                        title = "ALLOW REELS SENT IN CHATS",
+                        body = "Off: a Reel a friend sends you is blocked like any Reel. On: it opens as part of DMs.",
+                        checked = state.settings.allowReelsFromChats,
+                        onToggle = vm::setAllowReelsFromChats,
+                    )
+                }
+            }
             Spacer(Modifier.height(10.dp))
+        }
+        item {
+            SectionLabel("EMERGENCY PASS")
+            EmergencyBlock(
+                pass = state.settings.emergency,
+                today = state.usage.epochDay,
+                onEnabled = { vm.setEmergency(enabled = it) },
+                onMinutes = { vm.setEmergency(minutes = it) },
+                onUses = { vm.setEmergency(usesPerDay = it) },
+                onStart = vm::startEmergency,
+                onEnd = vm::endEmergency,
+            )
         }
         item {
             SectionLabel("OVERLAY CARD")
@@ -196,6 +235,8 @@ private fun SurfaceRow(
     usedMillis: Long,
     onEnabled: (Boolean) -> Unit,
     onMode: (LimitMode) -> Unit,
+    onCustomMinutes: (Int) -> Unit,
+    extra: @Composable () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(18.dp)
     Column(
@@ -214,16 +255,30 @@ private fun SurfaceRow(
             ArcSwitch(checked = policy.mode.isActive, onCheckedChange = onEnabled)
         }
         Spacer(Modifier.height(14.dp))
-        LimitChips(selected = policy.mode, onSelect = onMode)
+        LimitChips(selected = policy.mode, customMinutes = policy.customMinutes, onSelect = onMode)
+        if (policy.mode == LimitMode.CUSTOM) {
+            Spacer(Modifier.height(12.dp))
+            ArcSlider(
+                value = policy.customMinutes,
+                range = SurfacePolicy.MIN_CUSTOM_MINUTES..SurfacePolicy.MAX_CUSTOM_MINUTES,
+                step = 5,
+                onCommit = onCustomMinutes,
+                label = { "DAILY LIMIT // ${formatMinutes(it)}" },
+            )
+        }
         Spacer(Modifier.height(14.dp))
-        UsageLine(policy.mode, usedMillis)
+        UsageLine(policy, usedMillis)
+        extra()
     }
 }
 
+private fun formatMinutes(m: Int): String = if (m < 60) "${m}M" else "%dH%02dM".format(m / 60, m % 60)
+
 @Composable
-private fun UsageLine(mode: LimitMode, usedMillis: Long) {
+private fun UsageLine(policy: SurfacePolicy, usedMillis: Long) {
+    val mode = policy.mode
     val usedMin = usedMillis / 60_000L
-    val limit = mode.dailyMinutes
+    val limit = policy.limitMinutes
     Row(verticalAlignment = Alignment.CenterVertically) {
         val text = when {
             mode == LimitMode.HARD_BLOCK -> "ALWAYS BLOCKED"
@@ -234,6 +289,112 @@ private fun UsageLine(mode: LimitMode, usedMillis: Long) {
         Text(text, style = ArcType.value, color = ArcColors.Muted, modifier = Modifier.weight(1f))
         if (limit != null) {
             DotProgress(fraction = usedMillis / (limit * 60_000f), count = 16)
+        }
+    }
+}
+
+@Composable
+private fun EmergencyBlock(
+    pass: EmergencyPass,
+    today: Long,
+    onEnabled: (Boolean) -> Unit,
+    onMinutes: (Int) -> Unit,
+    onUses: (Int) -> Unit,
+    onStart: () -> Unit,
+    onEnd: () -> Unit,
+) {
+    val now by produceState(System.currentTimeMillis()) {
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(1_000L - value % 1_000L)
+        }
+    }
+    val shape = RoundedCornerShape(18.dp)
+    Column(Modifier.fillMaxWidth().border(1.dp, ArcColors.Border, shape).padding(16.dp)) {
+        ToggleLine(
+            title = "EMERGENCY UNLOCK",
+            body = "Need Instagram right now? Unlock everything for a set time. Start it from any " +
+                "full-screen ARC card (tap twice) or here.",
+            checked = pass.enabled,
+            onToggle = onEnabled,
+        )
+        if (pass.enabled) EmergencyControls(pass, today, now, onMinutes, onUses, onStart, onEnd)
+    }
+}
+
+@Composable
+private fun EmergencyControls(
+    pass: EmergencyPass,
+    today: Long,
+    now: Long,
+    onMinutes: (Int) -> Unit,
+    onUses: (Int) -> Unit,
+    onStart: () -> Unit,
+    onEnd: () -> Unit,
+) {
+    Column {
+        Spacer(Modifier.height(16.dp))
+        ArcSlider(
+            value = pass.minutes,
+            range = EmergencyPass.MIN_MINUTES..EmergencyPass.MAX_MINUTES,
+            step = 1,
+            onCommit = onMinutes,
+            label = { "LENGTH // ${it}M" },
+        )
+        Spacer(Modifier.height(12.dp))
+        Text("PASSES PER DAY", style = ArcType.label, color = ArcColors.Muted)
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            EmergencyPass.USES_CHOICES.forEach { n ->
+                val selected = n == pass.usesPerDay
+                val chip = RoundedCornerShape(50)
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(chip)
+                        .background(if (selected) ArcColors.Ink else ArcColors.Base)
+                        .border(1.dp, if (selected) ArcColors.Ink else ArcColors.Border, chip)
+                        .clickable { onUses(n) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (n == 0) "NO LIMIT" else "$n",
+                        style = ArcType.label,
+                        color = if (selected) ArcColors.Base else ArcColors.Muted,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val left = pass.usesLeft(today)
+            if (pass.isActive(now)) {
+                val secs = ((pass.activeUntil - now).coerceAtLeast(0L) + 999L) / 1_000L
+                SignalDot()
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "ACTIVE // %02d:%02d LEFT".format(secs / 60, secs % 60),
+                    style = ArcType.value,
+                    color = ArcColors.Ink,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlineAction("END NOW", onEnd)
+            } else {
+                Text(
+                    when (left) {
+                        null -> "UNLIMITED PASSES"
+                        0 -> "NO PASSES LEFT TODAY"
+                        else -> "$left OF ${pass.usesPerDay} LEFT TODAY"
+                    },
+                    style = ArcType.value,
+                    color = ArcColors.Muted,
+                    modifier = Modifier.weight(1f),
+                )
+                if (left != 0) OutlineAction("START · ${pass.minutes}M", onStart)
+            }
         }
     }
 }
@@ -255,6 +416,12 @@ private fun ModuleBlock(
             body = "Top-right readout of this Instagram session's active time and posts scrolled.",
             checked = modules.sessionTelemetry,
         ) { on -> onChange { it.copy(sessionTelemetry = on) } }
+        Divider()
+        ModuleRow(
+            title = "SILENCE COVERED MEDIA",
+            body = "Mutes media volume while an ARC card covers something, so blocked Reels can't be heard. Back on as soon as the card goes.",
+            checked = modules.silenceMedia,
+        ) { on -> onChange { it.copy(silenceMedia = on) } }
         Divider()
         ModuleRow(
             title = "HOLD TO PEEK",
@@ -326,12 +493,12 @@ private fun Footer() {
         Row(verticalAlignment = Alignment.CenterVertically) {
             DotMatrixText("ARC", dot = 1.6.dp, gap = 0.8.dp, color = ArcColors.Dim)
             Spacer(Modifier.size(10.dp))
-            Text("v0.1 // ON-DEVICE ONLY", style = ArcType.label, color = ArcColors.Dim)
+            Text("v${BuildConfig.VERSION_NAME} // ON-DEVICE ONLY", style = ArcType.label, color = ArcColors.Dim)
         }
         Spacer(Modifier.height(8.dp))
         Text(
             "Timers reset at local midnight. Detection is tuned for Instagram 45x; if a surface stops " +
-                "being covered after an Instagram update, see engine/instagram/InstagramIds.kt.",
+                "being covered after an Instagram update, the ids live in engine/instagram/InstagramIds.kt.",
             style = ArcType.body,
             color = ArcColors.Dim,
         )

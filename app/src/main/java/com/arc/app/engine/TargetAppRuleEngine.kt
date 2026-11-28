@@ -15,14 +15,24 @@ import com.arc.app.core.model.TargetApp
 interface TargetAppRuleEngine {
     val target: TargetApp
 
-    /** Full classification. Runs on window changes and (debounced) content changes. */
+    /**
+     * Full classification (~25 id lookups). Runs on window changes, after scrolling settles and
+     * every few seconds as a safety net.
+     */
     fun detect(window: WindowContext): Detection
 
     /**
-     * Cheap refresh while the user scrolls: re-measure moving regions, keep the classification.
-     * Default is a full [detect].
+     * Cheap refresh while the user scrolls (1–2 lookups): re-measure moving regions, keep the
+     * classification. [includeContent] also refreshes [Detection.contentKeys].
      */
-    fun track(window: WindowContext, previous: Detection): Detection = detect(window)
+    fun track(window: WindowContext, previous: Detection, includeContent: Boolean): Detection = detect(window)
+
+    /**
+     * Cheapest possible "did the screen change kind?" check (a handful of lookups), run on
+     * content changes. Return a value comparable to [Detection.signature]; when it differs the
+     * service runs a full [detect]. Null = always run [detect].
+     */
+    fun probe(window: WindowContext): String? = null
 }
 
 /** The focused window of the target app, as handed to [TargetAppRuleEngine.detect]. */
@@ -49,8 +59,12 @@ class WindowContext(
  * @property inline Short-video media squares inside a scrolling feed (in-feed Reels).
  * @property contentKeys Identities of the posts / Reels currently on screen; the telemetry
  *   module counts a "post" every time a new key appears.
+ * @property sharedInMessages [primary] is a short video opened from a chat (a friend sent it).
+ * @property signature Compact fingerprint matching [TargetAppRuleEngine.probe].
  * @property feedViewport The scrolling area in-feed regions are clipped to (engine-internal,
  *   reused by [TargetAppRuleEngine.track]).
+ * @property trackIds Ids that produced [inline] regions, so [TargetAppRuleEngine.track] only
+ *   looks those up (engine-internal).
  */
 data class Detection(
     val primary: Surface?,
@@ -59,7 +73,10 @@ data class Detection(
     val inline: List<InlineRegion>,
     val contentKeys: Set<String>,
     val debugLabel: String,
+    val sharedInMessages: Boolean = false,
+    val signature: String = "",
     val feedViewport: Rect? = null,
+    val trackIds: List<String> = emptyList(),
 ) {
     /** Surfaces whose daily timers should run while this detection holds. */
     val activeSurfaces: Set<Surface>

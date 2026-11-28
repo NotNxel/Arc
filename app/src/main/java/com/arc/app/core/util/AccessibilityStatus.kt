@@ -41,6 +41,22 @@ object AccessibilityStatus {
         awaitClose { context.contentResolver.unregisterContentObserver(observer) }
     }.distinctUntilChanged()
 
+    /**
+     * Android 12+ often switches on the accessibility *shortcut* for a newly enabled service,
+     * which shows a floating button with the app's icon on every screen. ARC never uses it.
+     * Returns false if the setting can't be read on this device.
+     */
+    fun isShortcutButtonOn(context: Context): Boolean = try {
+        val expected = ComponentName(context, ArcAccessibilityService::class.java)
+        val targets = Settings.Secure.getString(context.contentResolver, "accessibility_button_targets").orEmpty()
+        targets.split(':').any { entry ->
+            val name = ComponentName.unflattenFromString(entry.trim())
+            name == expected || entry.trim() == expected.flattenToShortString()
+        }
+    } catch (_: SecurityException) {
+        false
+    }
+
     fun settingsIntent(): Intent =
         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 

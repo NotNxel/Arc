@@ -8,6 +8,16 @@ import com.arc.app.core.model.SessionTelemetry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Emergency pass state as the overlay needs it. [usesLeft] null = unlimited. */
+data class EmergencyUi(
+    val enabled: Boolean = false,
+    val minutes: Int = 5,
+    val usesLeft: Int? = null,
+    val activeUntil: Long = 0L,
+) {
+    val available: Boolean get() = enabled && (usesLeft == null || usesLeft > 0)
+}
+
 /** Per-window observable state handed to the Compose content. */
 class OverlayWindowState(spec: OverlaySpec, frost: FrostMode) {
     val spec = MutableStateFlow(spec)
@@ -27,8 +37,12 @@ class OverlayEnvironment(
     /** Contextual frosted backdrops keyed by [OverlaySpec.key] (API 34+ only). */
     val backdrops = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
 
+    /** What the card's emergency button and the countdown badge show. */
+    val emergency = MutableStateFlow(EmergencyUi())
+
     var onPeek: (OverlaySpec) -> Unit = {}
     var onExit: (ExitAction) -> Unit = {}
+    var onEmergency: () -> Unit = {}
 
     private var audioHeld = false
 

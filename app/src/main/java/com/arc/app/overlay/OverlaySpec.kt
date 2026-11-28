@@ -9,6 +9,9 @@ enum class OverlayKind {
 
     /** Pinned over one in-feed media square. Touches pass through so the feed still scrolls. */
     INLINE,
+
+    /** Small top pill while an emergency pass runs ("EMERGENCY // 04:59"). Touch-through. */
+    BADGE,
 }
 
 enum class ExitAction { NONE, BACK, HOME }

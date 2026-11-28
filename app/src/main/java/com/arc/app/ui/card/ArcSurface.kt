@@ -2,12 +2,6 @@ package com.arc.app.ui.card
 
 import android.graphics.Bitmap
 import android.os.Build
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +29,7 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import com.arc.app.overlay.FrostMode
@@ -102,16 +97,23 @@ private fun Tint(alpha: Float) {
     Box(Modifier.fillMaxSize().background(ArcColors.Base.copy(alpha = alpha)))
 }
 
-/** Three soft grey light pools drifting slowly behind "glass". Opaque base, so nothing leaks. */
+/**
+ * Three soft grey light pools drifting slowly behind "glass". Opaque base, so nothing leaks.
+ * The drift steps ~8 times a second: re-blurring every frame would cost a full-window blur
+ * pass per frame for motion nobody can see.
+ */
 @Composable
 private fun SyntheticFrost(modifier: Modifier) {
-    val drift by rememberInfiniteTransition(label = "frost").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(14_000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "drift",
-    )
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(125L)
+            tick++
+        }
+    }
     Canvas(modifier.background(ArcColors.Raised).blur(36.dp, BlurredEdgeTreatment.Rectangle)) {
+        val phase = (tick % DRIFT_STEPS).toFloat() / DRIFT_STEPS
+        val drift = if (phase < 0.5f) phase * 2f else 2f - phase * 2f // triangle wave 0..1..0
         val w = size.width
         val h = size.height
         fun pool(cx: Float, cy: Float, r: Float, c: Color) = drawCircle(
@@ -137,7 +139,7 @@ fun FilmGrain(modifier: Modifier = Modifier, alpha: Float = 0.075f) {
             seed++
         }
     }
-    Canvas(modifier) {
+    Canvas(modifier.graphicsLayer()) {
         val s = seed // draw-phase read only
         val ox = ((s * 37) % GRAIN_TILE_PX).toFloat()
         val oy = ((s * 71) % GRAIN_TILE_PX).toFloat()
@@ -154,6 +156,7 @@ fun FilmGrain(modifier: Modifier = Modifier, alpha: Float = 0.075f) {
 }
 
 private const val GRAIN_TILE_PX = 128
+private const val DRIFT_STEPS = 224 // 28 s round trip at 8 steps per second
 
 private fun grainTile(px: Int): ImageBitmap {
     val rnd = Random(0x41_52_43) // "ARC": deterministic grain, identical across windows

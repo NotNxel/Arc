@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -23,7 +24,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -34,12 +39,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.SessionTelemetry
+import com.arc.app.overlay.EmergencyUi
 import com.arc.app.overlay.FrostMode
 import com.arc.app.ui.audio.AudioWaveform
 import com.arc.app.ui.dotmatrix.DotMatrixClock
 import com.arc.app.ui.dotmatrix.DotMatrixText
 import com.arc.app.ui.theme.ArcColors
 import com.arc.app.ui.theme.ArcType
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -70,6 +77,8 @@ fun ArcOverlayCard(
     cornerRadius: Dp = 24.dp,
     reserveBottom: Dp = 0.dp,
     underlay: (@Composable () -> Unit)? = null,
+    emergency: EmergencyUi? = null,
+    onEmergency: () -> Unit = {},
 ) {
     val details = remember { Animatable(0f) }
     LaunchedEffect(Unit) { details.animateTo(1f, tween(220)) }
@@ -104,6 +113,8 @@ fun ArcOverlayCard(
                         onExit = onExit,
                         reserveBottom = reserveBottom,
                         narrow = w < 300.dp,
+                        emergency = emergency,
+                        onEmergency = onEmergency,
                     )
                 }
             }
@@ -124,6 +135,8 @@ private fun FullLayout(
     onExit: () -> Unit,
     reserveBottom: Dp,
     narrow: Boolean,
+    emergency: EmergencyUi?,
+    onEmergency: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 16.dp)) {
         if (!narrow) {
@@ -157,6 +170,10 @@ private fun FullLayout(
             if (exitLabel != null) {
                 Spacer(Modifier.height(16.dp))
                 ExitPill(exitLabel, onExit)
+                if (emergency != null && emergency.available) {
+                    Spacer(Modifier.height(6.dp))
+                    EmergencyLink(emergency, onEmergency)
+                }
             }
         }
 
@@ -200,6 +217,65 @@ private fun ExitPill(label: String, onClick: () -> Unit) {
             .padding(horizontal = 18.dp, vertical = 9.dp),
     ) {
         Text(label, style = ArcType.label, color = ArcColors.Ink)
+    }
+}
+
+/**
+ * Two-tap emergency unlock: the first tap arms it for 4 s, the second starts the pass. Enough
+ * friction to be deliberate, little enough to be quick when it matters.
+ */
+@Composable
+private fun EmergencyLink(ui: EmergencyUi, onConfirm: () -> Unit) {
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(armed) {
+        if (armed) {
+            delay(4_000L)
+            armed = false
+        }
+    }
+    val left = ui.usesLeft?.let { " · $it LEFT" }.orEmpty()
+    Text(
+        text = if (armed) "TAP AGAIN TO UNLOCK ${ui.minutes}M" else "EMERGENCY · ${ui.minutes}M$left",
+        style = ArcType.label,
+        color = if (armed) ArcColors.Ink else ArcColors.Muted,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                if (armed) {
+                    armed = false
+                    onConfirm()
+                } else {
+                    armed = true
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    )
+}
+
+/** Countdown pill shown at the top of Instagram while an emergency pass runs. */
+@Composable
+fun EmergencyBadge(activeUntil: Long, modifier: Modifier = Modifier) {
+    val now by produceState(System.currentTimeMillis()) {
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(1_000L - value % 1_000L)
+        }
+    }
+    val left = ((activeUntil - now).coerceAtLeast(0L) + 999L) / 1_000L
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier
+            .fillMaxSize()
+            .clip(shape)
+            .background(ArcColors.Base.copy(alpha = 0.92f))
+            .border(1.dp, ArcColors.Border, shape)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        SignalDot()
+        Spacer(Modifier.size(8.dp))
+        DotMatrixText("EMERGENCY %02d:%02d".format(left / 60, left % 60), dot = 1.3.dp, gap = 0.65.dp)
     }
 }
 

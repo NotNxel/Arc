@@ -28,6 +28,12 @@ class OverlayController(
 
     val isShowing: Boolean get() = windows.isNotEmpty()
 
+    /** True if any visible window actually covers content (anything but the badge). */
+    val isCovering: Boolean get() = windows.values.any { it.state.spec.value.kind != OverlayKind.BADGE }
+
+    /** Keys of the windows on screen right now. */
+    val visibleKeys: Set<String> get() = windows.keys.toSet()
+
     /** Specs currently on screen with their live (tracked) bounds, for backdrop sampling. */
     fun liveRegions(filter: (FrostMode) -> Boolean): Map<String, Rect> =
         windows.values.filter { filter(it.state.frost.value) }.associate { it.key to it.currentBounds }
@@ -90,7 +96,7 @@ class OverlayController(
     }
 
     private fun frostFor(spec: OverlaySpec): FrostMode {
-        if (!env.modules.value.frostedGlass) return FrostMode.SOLID
+        if (spec.kind == OverlayKind.BADGE || !env.modules.value.frostedGlass) return FrostMode.SOLID
         if (spec.fullBleed && Build.VERSION.SDK_INT >= 31 && wm.isCrossWindowBlurEnabled) return FrostMode.WINDOW_BLUR
         if (Build.VERSION.SDK_INT >= 34) return FrostMode.CONTEXT
         return FrostMode.SYNTHETIC

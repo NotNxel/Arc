@@ -50,6 +50,7 @@ internal class PeekLedger {
                         now - e.grantedAt > LONG_PEEK_MS
                     left || capped
                 }
+                OverlayKind.BADGE -> true // never peeked; drop if it ever got here
             }
         }
         return entries.size != sizeBefore

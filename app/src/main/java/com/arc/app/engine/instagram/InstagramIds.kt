@@ -41,9 +41,9 @@ internal object InstagramIds {
     val CLIPS_SHELL = listOf(CLIPS_PAGER, CLIPS_CONTAINER, CLIPS_ROOT)
 
     /**
-     * A Reel opened from a DM renders the same clips shell plus a reply bar. ARC treats it as
-     * part of DMs (you opened what a friend sent), unless Instagram shows its algorithmic
-     * "suggested" carousel, which is Reels again.
+     * A Reel opened from a DM renders the same clips shell plus a reply bar. It is still a Reel
+     * (blocked with Reels) unless the user turns on "Allow Reels sent in chats", and never
+     * when Instagram shows its algorithmic "suggested" carousel.
      */
     val DM_REEL_PLAYER_MARKERS = listOf("reply_bar_container", "reel_viewer_message_composer")
     const val SUGGESTED_TITLE = "suggested_title"
@@ -78,4 +78,10 @@ internal object InstagramIds {
 
     /** Media holders of Reels inside the feed. Every feed video is a Reel nowadays. */
     val FEED_REEL_MEDIA = listOf("video_container", "video_states")
+
+    /**
+     * The cheap "did the screen change kind?" fingerprint checked on content changes: Stories
+     * viewer, Reels viewer, DM thread, DM inbox. Four lookups instead of ~25.
+     */
+    val PROBE = listOf("reel_viewer_root", CLIPS_PAGER, "direct_thread_header", "direct_inbox_action_bar")
 }

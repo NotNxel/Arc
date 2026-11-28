@@ -11,15 +11,15 @@ enum class Surface(val storageKey: String) {
     FULL_APP("full_app"),
 }
 
-/** The four choices on the dashboard chips. */
-enum class LimitMode(val storageKey: String, val dailyMinutes: Int?) {
+/** The dashboard chips. CUSTOM uses [SurfacePolicy.customMinutes]. */
+enum class LimitMode(val storageKey: String, val presetMinutes: Int?) {
     OFF("off", null),
     MIN_15("15m", 15),
     MIN_30("30m", 30),
+    CUSTOM("custom", null),
     HARD_BLOCK("hard", null);
 
     val isActive: Boolean get() = this != OFF
-    val dailyLimitMillis: Long? get() = dailyMinutes?.let { it * 60_000L }
 
     companion object {
         fun fromKey(key: String?): LimitMode? = entries.firstOrNull { it.storageKey == key }
@@ -38,9 +38,24 @@ data class PolicyKey(val packageName: String, val surface: Surface) {
 data class SurfacePolicy(
     val mode: LimitMode,
     val lastActiveMode: LimitMode,
+    /** The user's own daily limit, used when [mode] is CUSTOM. */
+    val customMinutes: Int = DEFAULT_CUSTOM_MINUTES,
 ) {
     init {
         require(lastActiveMode != LimitMode.OFF) { "lastActiveMode must be a real limit" }
+    }
+
+    /** Daily allowance in minutes, or null for OFF / HARD_BLOCK. */
+    val limitMinutes: Int?
+        get() = when (mode) {
+            LimitMode.CUSTOM -> customMinutes
+            else -> mode.presetMinutes
+        }
+
+    companion object {
+        const val DEFAULT_CUSTOM_MINUTES = 45
+        const val MIN_CUSTOM_MINUTES = 5
+        const val MAX_CUSTOM_MINUTES = 240
     }
 }
 
@@ -48,11 +63,47 @@ data class OverlayModules(
     val sessionTelemetry: Boolean = true,
     val holdToPeek: Boolean = true,
     val frostedGlass: Boolean = false,
+    /** Mute media volume while any ARC card is on screen (covered Reels keep playing). */
+    val silenceMedia: Boolean = true,
 )
+
+/**
+ * Emergency pass: unlocks every ARC block for [minutes], at most [usesPerDay] times a day
+ * (0 = unlimited). [activeUntil] is wall-clock epoch millis; [usedDay]/[usedCount] track today.
+ */
+data class EmergencyPass(
+    val enabled: Boolean = true,
+    val minutes: Int = 5,
+    val usesPerDay: Int = 3,
+    val activeUntil: Long = 0L,
+    val usedDay: Long = 0L,
+    val usedCount: Int = 0,
+) {
+    fun isActive(nowWall: Long): Boolean = nowWall < activeUntil
+
+    /** Passes left today; null means unlimited. */
+    fun usesLeft(today: Long): Int? {
+        if (usesPerDay == 0) return null
+        val used = if (usedDay == today) usedCount else 0
+        return (usesPerDay - used).coerceAtLeast(0)
+    }
+
+    fun canStart(today: Long, nowWall: Long): Boolean =
+        enabled && !isActive(nowWall) && (usesLeft(today)?.let { it > 0 } ?: true)
+
+    companion object {
+        const val MIN_MINUTES = 1
+        const val MAX_MINUTES = 30
+        val USES_CHOICES = listOf(1, 3, 5, 0)
+    }
+}
 
 data class ArcSettings(
     val policies: Map<PolicyKey, SurfacePolicy>,
     val modules: OverlayModules,
+    val emergency: EmergencyPass = EmergencyPass(),
+    /** Reels a friend sends in DMs count as DMs instead of Reels. Off = they are blocked as Reels. */
+    val allowReelsFromChats: Boolean = false,
 ) {
     fun policy(key: PolicyKey): SurfacePolicy =
         policies[key] ?: TargetCatalog.defaultPolicy(key)
@@ -105,11 +156,11 @@ sealed interface BlockStatus {
     data class Blocked(val reason: String) : BlockStatus
 
     companion object {
-        fun of(policy: SurfacePolicy, usedMillis: Long): BlockStatus = when (val mode = policy.mode) {
-            LimitMode.OFF -> Allowed
-            LimitMode.HARD_BLOCK -> Blocked("HARD BLOCK")
-            LimitMode.MIN_15, LimitMode.MIN_30 ->
-                if (usedMillis >= mode.dailyLimitMillis!!) Blocked("${mode.dailyMinutes}M USED TODAY") else Allowed
+        fun of(policy: SurfacePolicy, usedMillis: Long): BlockStatus {
+            if (policy.mode == LimitMode.OFF) return Allowed
+            if (policy.mode == LimitMode.HARD_BLOCK) return Blocked("HARD BLOCK")
+            val minutes = policy.limitMinutes ?: return Allowed
+            return if (usedMillis >= minutes * 60_000L) Blocked("${minutes}M USED TODAY") else Allowed
         }
     }
 }
@@ -123,4 +174,6 @@ data class AppState(
     val targetInstalled: Boolean = true,
     val audioCaptureGranted: Boolean = false,
     val telemetry: SessionTelemetry = SessionTelemetry(),
+    /** Android's floating accessibility button is showing ARC's icon on every screen. */
+    val shortcutBubbleOn: Boolean = false,
 )

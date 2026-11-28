@@ -157,7 +157,7 @@ internal class OverlayWindow(
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
             WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-        if (spec.kind == OverlayKind.INLINE) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        if (spec.kind != OverlayKind.SURFACE) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (frost == FrostMode.WINDOW_BLUR) f = f or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
         return f
     }

@@ -19,10 +19,12 @@ import android.view.accessibility.AccessibilityEvent
 import com.arc.app.ArcGraph
 import com.arc.app.BuildConfig
 import com.arc.app.core.model.ArcSettings
+import com.arc.app.core.time.LocalDay
 import com.arc.app.engine.Detection
 import com.arc.app.engine.TargetRegistry
 import com.arc.app.engine.WindowContext
 import com.arc.app.overlay.BackdropSampler
+import com.arc.app.overlay.EmergencyUi
 import com.arc.app.overlay.ExitAction
 import com.arc.app.overlay.FrostMode
 import com.arc.app.overlay.OverlayController
@@ -47,16 +49,24 @@ import java.util.concurrent.Executors
  *
  * Pipeline (main thread unless noted):
  *
- *   AccessibilityEvent ──► requestScan() ──► scan loop ──► [scan thread] resolve foreground
- *   window + engine.detect()/track() ──► apply(): UsageMeter + PeekLedger ──► BlockPolicy
- *   ──► OverlayController (TYPE_ACCESSIBILITY_OVERLAY windows with Compose content)
+ *   AccessibilityEvent ──► request*() ──► scan loop ──► [scan thread] resolve foreground window,
+ *   then engine.detect() / probe() / track() ──► apply(): UsageMeter + PeekLedger ──►
+ *   BlockPolicy ──► OverlayController (TYPE_ACCESSIBILITY_OVERLAY windows, Compose content)
+ *
+ * Every id lookup is an IPC that runs on Instagram's UI thread, so lookups are rationed in
+ * three tiers (this is what keeps scrolling smooth):
+ *
+ *  - TRACK (1–2 lookups) on every scroll event: re-measure the Reels that move.
+ *  - PROBE (4 lookups, at most every [PROBE_INTERVAL_MS]) on content changes: has the screen
+ *    changed kind? Only if the fingerprint changed does a FULL scan follow.
+ *  - FULL (~25 lookups) on real window changes, once scrolling settles, and every
+ *    [SAFETY_SCAN_MS] as a safety net.
  *
  * Scans are conflated: while one runs, further requests collapse into a single follow-up.
- * Scroll events are urgent and use the engine's cheap `track()` path; content-change storms
- * (video progress bars fire constantly) are debounced. A 1 s ticker drives the timers, catches
- * limits that run out while nothing on screen changes, and does a safety re-scan.
  */
 class ArcAccessibilityService : AccessibilityService() {
+
+    private enum class ScanKind { FULL, PROBE, TRACK }
 
     private var connected = false
     private lateinit var graph: ArcGraph
@@ -67,6 +77,7 @@ class ArcAccessibilityService : AccessibilityService() {
     private lateinit var env: OverlayEnvironment
     private lateinit var overlays: OverlayController
     private lateinit var meter: UsageMeter
+    private lateinit var silencer: MediaSilencer
     private lateinit var power: PowerManager
     private lateinit var keyguard: KeyguardManager
     private var backdrops: BackdropSampler? = null
@@ -75,20 +86,24 @@ class ArcAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var settings: ArcSettings = ArcSettings.DEFAULT
     private var current: TargetScan? = null
+    private var lastShownKeys: Set<String> = emptySet()
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var pendingFull = true
-    private var pendingForce = true
-    private var pendingUrgent = true
+    private var pendingProbe = false
+    private var pendingTrack = false
     private var lastScrollAt = 0L
+    private var lastProbeAt = 0L
+    private var lastContentKeysAt = 0L
     private var lastScanDoneAt = 0L
     private var settleJob: Job? = null
+    private var delayedWake: Job? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> leaveTarget()
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> requestScan(full = true, urgent = true, force = true)
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> requestFull()
             }
         }
     }
@@ -106,12 +121,14 @@ class ArcAccessibilityService : AccessibilityService() {
         power = getSystemService(PowerManager::class.java)
         keyguard = getSystemService(KeyguardManager::class.java)
         geometry = ScreenGeometry(this, wm).also { it.refresh() }
+        silencer = MediaSilencer(this)
 
         env = OverlayEnvironment(graph.audio, graph.liveTelemetry).apply {
             // Posted, never inline: these fire from inside the overlay's own Compose frame or
             // touch dispatch, and granting a peek removes that very window.
             onPeek = { spec -> mainHandler.post { grantPeek(spec) } }
             onExit = { action -> mainHandler.post { performExit(action) } }
+            onEmergency = { graph.appScope.launch { graph.repository.startEmergency() } }
         }
         overlays = OverlayController(this, wm, env)
         meter = UsageMeter(graph.repository, graph.appScope, graph.liveTelemetry, SystemClock.elapsedRealtime())
@@ -136,6 +153,7 @@ class ArcAccessibilityService : AccessibilityService() {
                 val frostChanged = next.modules.frostedGlass != settings.modules.frostedGlass
                 settings = next
                 env.modules.value = next.modules
+                publishEmergency()
                 if (frostChanged) env.backdrops.value = emptyMap()
                 render()
             }
@@ -145,29 +163,41 @@ class ArcAccessibilityService : AccessibilityService() {
 
         connected = true
         graph.serviceRunning.value = true
-        requestScan(full = true, urgent = true, force = true)
+        requestFull()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!connected || event == null) return
         val fromTarget = TargetRegistry.isTarget(event.packageName)
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
-            -> if (fromTarget || current != null) requestScan(full = true, urgent = true, force = true)
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ->
+                if (fromTarget || current != null) requestFull()
+
+            // ARC's own overlay windows appearing/disappearing also fire this; only focus or
+            // active-window changes can mean "the user switched apps".
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> if (current != null || fromTarget) {
+                val focusChange = Build.VERSION.SDK_INT < 28 ||
+                    event.windowChanges and (AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or AccessibilityEvent.WINDOWS_CHANGE_ACTIVE) != 0
+                if (focusChange) requestFull()
+            }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (fromTarget) {
                 lastScrollAt = SystemClock.uptimeMillis()
                 if (peek.onScroll(lastScrollAt)) render()
-                requestScan(full = false, urgent = true)
+                pendingTrack = true
+                wake.trySend(Unit)
                 scheduleSettle()
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> if (fromTarget) {
-                // Playing video fires these constantly: throttle, unless a pane (fragment)
-                // actually appeared or disappeared, e.g. the Stories viewer opening.
-                val paneChange = event.contentChangeTypes and PANE_CHANGES != 0
-                requestScan(full = true, urgent = paneChange)
+                // Playing video fires these constantly. A pane (fragment) appearing or
+                // disappearing is a real screen change; everything else only gets a probe.
+                if (event.contentChangeTypes and PANE_CHANGES != 0) {
+                    requestFull()
+                } else {
+                    pendingProbe = true
+                    wake.trySend(Unit)
+                }
             }
         }
     }
@@ -179,7 +209,7 @@ class ArcAccessibilityService : AccessibilityService() {
         if (!connected) return
         geometry.refresh()
         overlays.resetCalibration()
-        requestScan(full = true, urgent = true, force = true)
+        requestFull()
     }
 
     override fun onDestroy() {
@@ -188,6 +218,7 @@ class ArcAccessibilityService : AccessibilityService() {
             mainHandler.removeCallbacksAndMessages(null)
             graph.serviceRunning.value = false
             meter.onForeground(null, SystemClock.elapsedRealtime()) // final flush on appScope
+            silencer.unmuteNow()
             try {
                 unregisterReceiver(screenReceiver)
             } catch (_: IllegalArgumentException) {
@@ -202,15 +233,8 @@ class ArcAccessibilityService : AccessibilityService() {
 
     // ---- scanning -----------------------------------------------------------------------------
 
-    /**
-     * @param full a full classification is wanted (vs. the cheap scroll-tracking pass)
-     * @param urgent skip the content-change throttle
-     * @param force run the full pass even mid-scroll (window changes, settle, safety)
-     */
-    private fun requestScan(full: Boolean, urgent: Boolean, force: Boolean = false) {
-        if (full) pendingFull = true
-        if (force) pendingForce = true
-        if (urgent) pendingUrgent = true
+    private fun requestFull() {
+        pendingFull = true
         wake.trySend(Unit)
     }
 
@@ -218,30 +242,63 @@ class ArcAccessibilityService : AccessibilityService() {
         settleJob?.cancel()
         settleJob = scope.launch {
             delay(SETTLE_MS)
-            requestScan(full = true, urgent = true, force = true)
+            requestFull()
+        }
+    }
+
+    private fun wakeLater(ms: Long) {
+        if (delayedWake?.isActive == true) return
+        delayedWake = scope.launch {
+            delay(ms)
+            wake.trySend(Unit)
         }
     }
 
     private suspend fun scanLoop() {
         while (scope.isActive) {
             wake.receive()
-            if (!pendingUrgent) {
-                val wait = CONTENT_DEBOUNCE_MS - (SystemClock.uptimeMillis() - lastScanDoneAt)
-                if (wait > 0) delay(wait)
+            val now = SystemClock.uptimeMillis()
+            val scrolling = now - lastScrollAt < SCROLL_ACTIVE_MS
+            val kind = when {
+                pendingFull && (!scrolling || current == null) -> ScanKind.FULL
+                pendingTrack -> ScanKind.TRACK
+                pendingProbe && !scrolling -> {
+                    val wait = PROBE_INTERVAL_MS - (now - lastProbeAt)
+                    if (wait > 0) {
+                        wakeLater(wait)
+                        continue
+                    }
+                    ScanKind.PROBE
+                }
+                else -> {
+                    // Fulls/probes requested mid-scroll run once the scroll has settled.
+                    if (pendingFull || pendingProbe) wakeLater(untilScrollSettles(now))
+                    continue
+                }
             }
-            // Mid-scroll, content-change storms would turn every tracking pass into a full one.
-            // Defer those to the settle scan that follows the last scroll event.
-            val scrolling = SystemClock.uptimeMillis() - lastScrollAt < SCROLL_ACTIVE_MS
-            val full = pendingForce || current == null || (pendingFull && !scrolling)
-            if (full) pendingFull = false
-            pendingForce = false
-            pendingUrgent = false
+            when (kind) {
+                ScanKind.FULL -> {
+                    pendingFull = false
+                    pendingProbe = false
+                    pendingTrack = false
+                }
+                ScanKind.TRACK -> pendingTrack = false
+                ScanKind.PROBE -> {
+                    pendingProbe = false
+                    lastProbeAt = now
+                }
+            }
+            val withContent = kind != ScanKind.TRACK || now - lastContentKeysAt >= CONTENT_KEYS_INTERVAL_MS
+            if (withContent) lastContentKeysAt = now
             val previous = current
-            val result = withContext(scanDispatcher) { scan(full, previous) }
+            val result = withContext(scanDispatcher) { scan(kind, withContent, previous) }
             lastScanDoneAt = SystemClock.uptimeMillis()
             apply(result)
+            if (pendingFull || pendingProbe) wakeLater(untilScrollSettles(SystemClock.uptimeMillis()))
         }
     }
+
+    private fun untilScrollSettles(now: Long): Long = (SCROLL_ACTIVE_MS - (now - lastScrollAt)).coerceAtLeast(16L)
 
     private sealed interface ScanResult {
         data object Unavailable : ScanResult
@@ -250,7 +307,7 @@ class ArcAccessibilityService : AccessibilityService() {
     }
 
     /** Runs on the scan thread: all accessibility IPC happens here. */
-    private fun scan(full: Boolean, previous: TargetScan?): ScanResult {
+    private fun scan(kind: ScanKind, withContent: Boolean, previous: TargetScan?): ScanResult {
         val list = try {
             windows
         } catch (_: RuntimeException) {
@@ -267,15 +324,28 @@ class ArcAccessibilityService : AccessibilityService() {
             density = geometry.density,
         )
         val started = SystemClock.uptimeMillis()
+        val same = previous != null && previous.windowId == ctx.windowId && previous.target == engine.target
+        var label = kind.name
         val detection: Detection = try {
-            val sameWindow = previous != null && previous.windowId == ctx.windowId && previous.target == engine.target
-            if (!full && sameWindow) engine.track(ctx, previous!!.detection) else engine.detect(ctx)
+            when {
+                kind == ScanKind.FULL || !same -> engine.detect(ctx)
+                kind == ScanKind.TRACK -> engine.track(ctx, previous!!.detection, withContent)
+                else -> {
+                    val signature = engine.probe(ctx)
+                    if (signature == null || signature != previous!!.detection.signature) {
+                        label = "PROBE>FULL"
+                        engine.detect(ctx)
+                    } else {
+                        engine.track(ctx, previous.detection, withContent)
+                    }
+                }
+            }
         } catch (e: RuntimeException) {
             Log.w(TAG, "detect failed", e)
             return ScanResult.Unavailable
         }
         if (BuildConfig.DEBUG) {
-            Log.d(SCAN_TAG, "${if (full) "full" else "track"} ${SystemClock.uptimeMillis() - started}ms ${detection.debugLabel}")
+            Log.d(SCAN_TAG, "$label ${SystemClock.uptimeMillis() - started}ms ${detection.debugLabel}")
         }
         return ScanResult.OnTarget(TargetScan(engine.target, ctx.windowId, bounds, ctx.safeArea, detection))
     }
@@ -296,7 +366,7 @@ class ArcAccessibilityService : AccessibilityService() {
                     meter.onForeground(scan.target.packageName, nowElapsed)
                 }
                 current = scan
-                meter.onDetection(scan.target.packageName, scan.detection, nowElapsed)
+                meter.onDetection(scan.target.packageName, BlockPolicy.effective(scan.detection, settings), nowElapsed)
                 render()
             }
         }
@@ -308,24 +378,69 @@ class ArcAccessibilityService : AccessibilityService() {
         peek.clear()
         meter.onForeground(null, SystemClock.elapsedRealtime())
         overlays.clear()
+        lastShownKeys = emptySet()
+        silencer.update(silence = false, newCardAppeared = false)
     }
 
     private fun render() {
         if (!connected) return
-        val scan = current ?: return overlays.clear()
-        peek.reconcile(scan.detection, SystemClock.uptimeMillis())
-        overlays.render(BlockPolicy.plan(scan, settings, meter.snapshot(), peek))
+        val scan = current
+        if (scan == null) {
+            overlays.clear()
+            silencer.update(silence = false, newCardAppeared = false)
+            return
+        }
+        peek.reconcile(BlockPolicy.effective(scan.detection, settings), SystemClock.uptimeMillis())
+        val specs = BlockPolicy.plan(
+            scan = scan,
+            settings = settings,
+            usage = meter.snapshot(),
+            peek = peek,
+            nowWall = System.currentTimeMillis(),
+            badgeBounds = badgeBounds(scan.safeArea),
+        )
+        overlays.render(specs)
+
+        val keys = overlays.visibleKeys
+        val newCard = (keys - lastShownKeys).any { it != BlockPolicy.BADGE_KEY }
+        lastShownKeys = keys
+        silencer.update(silence = settings.modules.silenceMedia && overlays.isCovering, newCardAppeared = newCard)
+    }
+
+    private fun badgeBounds(safe: Rect): Rect {
+        val d = geometry.density
+        val w = (BADGE_W_DP * d).toInt()
+        val h = (BADGE_H_DP * d).toInt()
+        val top = safe.top + (BADGE_TOP_DP * d).toInt()
+        val left = safe.centerX() - w / 2
+        return Rect(left, top, left + w, top + h)
+    }
+
+    private fun publishEmergency() {
+        val pass = settings.emergency
+        env.emergency.value = EmergencyUi(
+            enabled = pass.enabled,
+            minutes = pass.minutes,
+            usesLeft = pass.usesLeft(LocalDay.today()),
+            activeUntil = pass.activeUntil,
+        )
     }
 
     private suspend fun tickLoop() {
+        var wasEmergency = false
         while (scope.isActive) {
             delay(TICK_MS)
             val present = isUserPresent()
             if (!present && current != null) leaveTarget()
             meter.tick(SystemClock.elapsedRealtime(), present)
+            val emergency = settings.emergency.isActive(System.currentTimeMillis())
+            if (emergency != wasEmergency) {
+                wasEmergency = emergency
+                publishEmergency() // pass ended: refresh uses-left on the card
+            }
             val scan = current ?: continue
-            render() // a timed limit may have just run out
-            if (SystemClock.uptimeMillis() - lastScanDoneAt > SAFETY_SCAN_MS) requestScan(full = true, urgent = true, force = true)
+            render() // a timed limit may have just run out, or the emergency pass ended
+            if (SystemClock.uptimeMillis() - lastScanDoneAt > SAFETY_SCAN_MS) requestFull()
             backdrops?.maybeSample(
                 windowId = scan.windowId,
                 windowBounds = scan.windowBounds,
@@ -354,13 +469,17 @@ class ArcAccessibilityService : AccessibilityService() {
     private companion object {
         const val TAG = "ARC/Service"
         const val SCAN_TAG = "ARC/Scan"
-        const val CONTENT_DEBOUNCE_MS = 220L
+        const val PROBE_INTERVAL_MS = 350L
+        const val CONTENT_KEYS_INTERVAL_MS = 600L
+        const val SETTLE_MS = 260L
+        const val SCROLL_ACTIVE_MS = 250L
+        const val TICK_MS = 1_000L
+        const val SAFETY_SCAN_MS = 3_000L
+        const val BADGE_W_DP = 214
+        const val BADGE_H_DP = 30
+        const val BADGE_TOP_DP = 6
         const val PANE_CHANGES = AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_APPEARED or
             AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED or
             AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_TITLE
-        const val SETTLE_MS = 160L
-        const val SCROLL_ACTIVE_MS = 250L
-        const val TICK_MS = 1_000L
-        const val SAFETY_SCAN_MS = 1_500L
     }
 }

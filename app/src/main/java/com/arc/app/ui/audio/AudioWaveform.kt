@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.collectAsState
 import com.arc.app.core.audio.AudioPulse
@@ -43,6 +44,7 @@ fun AudioWaveform(
     var frame by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(Unit) {
+        var lastDraw = 0L
         while (true) {
             withFrameMillis { t ->
                 val src = latestTarget
@@ -53,7 +55,11 @@ fun AudioWaveform(
                     if (abs(next - display[i]) > 0.0005f) moved = true
                     display[i] = if (abs(next) < 0.0005f && goal == 0f) 0f else next
                 }
-                if (moved) frame = t
+                // Capped at ~30 fps: plenty for a 1dp line, half the GPU work over a scrolling feed.
+                if (moved && t - lastDraw >= FRAME_MS) {
+                    lastDraw = t
+                    frame = t
+                }
             }
         }
     }
@@ -62,7 +68,7 @@ fun AudioWaveform(
         Brush.horizontalGradient(0f to Color.Transparent, 0.18f to color, 0.82f to color, 1f to Color.Transparent)
     }
 
-    Canvas(modifier) {
+    Canvas(modifier.graphicsLayer()) {
         frame // draw-phase read: redraw when the eased samples move
         val n = display.size
         val mid = size.height / 2f
@@ -93,4 +99,5 @@ fun AudioWaveform(
     }
 }
 
-private const val EASE = 0.35f
+private const val EASE = 0.45f
+private const val FRAME_MS = 33L

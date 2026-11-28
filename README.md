@@ -24,9 +24,11 @@ Command line: `./gradlew assembleDebug` (or `assembleRelease`, which is signed w
 | **DMs** | `direct_tab`, `direct_inbox_*`, `direct_thread_header`, `row_thread_composer_*`, focused "Message…" composer | Inbox: above the bottom nav. Thread: full screen. |
 | **Full app** | any Instagram window | Full screen + **CLOSE APP** (Home) |
 
-Each surface has its own mode: **Off · 15m · 30m · Hard Block**. Timed modes count only while that surface is on screen and the phone is unlocked. Usage is saved to DataStore every 10 s and when you leave Instagram, and resets at local midnight.
+Each surface has its own mode: **Off · 15m · 30m · Custom (5 min–4 h) · Hard Block**. Timed modes count only while that surface is on screen and the phone is unlocked. Usage is saved to DataStore every 10 s and when you leave Instagram, and resets at local midnight.
 
-A Reel opened from a DM (reply bar visible) counts as **DMs**, not Reels, unless Instagram shows its "suggested" carousel.
+A Reel opened from a DM counts as a **Reel** and is blocked with Reels. Turn on *Allow Reels sent in chats* (under Reels) to treat it as part of DMs instead.
+
+**Emergency pass:** unlocks everything for a length you choose (1–30 min), a set number of times per day (1, 3, 5 or no limit). Start it by tapping twice on any full-screen card, or from the dashboard. A small countdown pill sits at the top of Instagram while it runs.
 
 ### Overlay card modules
 * **Always on:** dot-matrix `HH:mm` clock (Canvas, unlit dots stay faintly visible, the colon blinks) and a 1dp monochrome waveform that rests as a flat hairline when nothing plays.
@@ -57,7 +59,12 @@ ui/dashboard/…                  dashboard, live preview, limit chips
 
 **Adding YouTube Shorts:** add `TargetCatalog.YOUTUBE` to `TargetCatalog.all`, then add `YouTubeShortsRuleEngine()` to `TargetRegistry.engines`. The dashboard, timers and overlay pick it up automatically. Confirm the ids first (see below).
 
-**Performance:** detection uses `findAccessibilityNodeInfosByViewId`, which does the search inside Instagram in one IPC call, instead of walking the tree. Scroll events take a cheap path that re-measures only the moving Reels (about 3 lookups). Content-change bursts from playing video are throttled to roughly 220 ms, unless a pane actually appeared or disappeared. Full classification waits until scrolling settles.
+**Performance:** each id lookup is an IPC that runs on Instagram's UI thread, so lookups are rationed in three tiers:
+* **Track** (1–2 lookups) on every scroll event.
+* **Probe** (4 lookups, at most every 350 ms) on content changes. It only escalates if the screen changed kind.
+* **Full** (~25 lookups) on real window changes, after scrolling settles, and every 3 s.
+
+The service deliberately does not set `flagIncludeNotImportantViews`, and it fetches window roots without prefetching. Card animations draw in their own layers, at 30 fps or less.
 
 ## Things to know
 
@@ -68,7 +75,8 @@ ui/dashboard/…                  dashboard, live preview, limit chips
 
   All tiers add the film grain. The dashboard preview shows true RenderEffect frost over a mock Reel.
 * **Feed cards let touches through** (`FLAG_NOT_TOUCHABLE`), otherwise you couldn't scroll past a covered Reel. Tapping a covered Reel opens Instagram's Reels viewer, which ARC then blocks full screen. The peek ring sits in a small separate touchable window.
-* **Audio isn't silenced.** ARC hides the visuals, but a covered in-feed Reel can still autoplay sound.
+* **Silence covered media** (on by default) mutes media volume while any ARC card is on screen and unmutes it about 0.7 s after the last one goes. ARC uses mute/unmute, so your volume level is kept. If you had already muted media yourself, ARC leaves it alone.
+* **A floating ARC button on every screen** is Android's accessibility *shortcut*, which Android 12+ often switches on for new accessibility apps. ARC doesn't use it. Go to *Settings → Accessibility → ARC Focus Shield* and turn off *ARC Focus Shield shortcut*. The dashboard shows this tip when it detects the button.
 * **Waveform tiers:** `Visualizer` on the output mix (needs RECORD_AUDIO; the microphone is never opened, and some OEMs block it). Without that, a procedural wave follows `AudioManager.isMusicActive`. Otherwise a flat hairline.
 * **When Instagram renames ids,** a surface just stops being covered. To re-harvest the ids (pause any video first):
   ```bash
