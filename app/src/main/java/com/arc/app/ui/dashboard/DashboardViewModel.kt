@@ -1,0 +1,97 @@
+package com.arc.app.ui.dashboard
+
+import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.arc.app.ArcGraph
+import com.arc.app.core.data.ArcRepository
+import com.arc.app.core.model.AppState
+import com.arc.app.core.model.LimitMode
+import com.arc.app.core.model.OverlayModules
+import com.arc.app.core.model.PolicyKey
+import com.arc.app.core.model.TargetCatalog
+import com.arc.app.core.time.LocalDay
+import com.arc.app.core.util.AccessibilityStatus
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+class DashboardViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val graph = ArcGraph.get(app)
+    private val repo = graph.repository
+    private val resumes = MutableStateFlow(0)
+
+    /** Re-evaluates "today" so the counters visibly reset at midnight while the app is open. */
+    private val today = flow {
+        while (true) {
+            emit(LocalDay.today())
+            delay(30_000L)
+        }
+    }.distinctUntilChanged()
+
+    private val usageToday = combine(repo.storedUsage, today) { stored, day -> ArcRepository.usageFor(day, stored) }
+
+    private val system = combine(
+        AccessibilityStatus.enabledFlow(app),
+        graph.serviceRunning,
+        resumes,
+    ) { enabled, running, _ -> Triple(enabled, running, environmentChecks()) }
+
+    val state: StateFlow<AppState> = combine(
+        repo.settings,
+        usageToday,
+        system,
+        graph.liveTelemetry,
+    ) { settings, usage, (enabled, running, checks), telemetry ->
+        AppState(
+            settings = settings,
+            usage = usage,
+            serviceEnabled = enabled,
+            serviceRunning = running,
+            targetInstalled = checks.first,
+            audioCaptureGranted = checks.second,
+            telemetry = telemetry,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AppState())
+
+    /** Permissions and installs can change while ARC is in the background. */
+    fun onResume() = resumes.update { it + 1 }
+
+    fun setMode(key: PolicyKey, mode: LimitMode) {
+        viewModelScope.launch { repo.setMode(key, mode) }
+    }
+
+    fun setEnabled(key: PolicyKey, enabled: Boolean) {
+        viewModelScope.launch { repo.setEnabled(key, enabled) }
+    }
+
+    fun updateModules(transform: (OverlayModules) -> OverlayModules) {
+        viewModelScope.launch { repo.updateModules(transform) }
+    }
+
+    private fun environmentChecks(): Pair<Boolean, Boolean> {
+        val app = getApplication<Application>()
+        val installed = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.packageManager.getPackageInfo(TargetCatalog.INSTAGRAM_PACKAGE, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                app.packageManager.getPackageInfo(TargetCatalog.INSTAGRAM_PACKAGE, 0)
+            }
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+        return installed to graph.audio.hasCaptureGrant()
+    }
+}

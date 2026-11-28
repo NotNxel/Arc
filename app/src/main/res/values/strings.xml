@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ARC</string>
+    <string name="accessibility_service_label">ARC Focus Shield</string>
+    <string name="accessibility_service_description">ARC watches which Instagram screen is open (Reels, Stories, Direct Messages) and covers the ones you limited with its overlay card. Screen structure is inspected in memory only; nothing is recorded, stored or sent anywhere.</string>
+</resources>

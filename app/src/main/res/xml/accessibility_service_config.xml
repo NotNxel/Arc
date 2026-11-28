@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    ARC accessibility service configuration.
+
+    * No android:packageNames filter on purpose: ARC must also see the window change when you
+      leave Instagram (launcher, recents, another app) so it can tear its overlays down. Events
+      from other packages are dropped on the first line of onAccessibilityEvent().
+    * typeWindowsChanged + flagRetrieveInteractiveWindows let ARC resolve the *focused* app
+      window, ignoring the keyboard, the notification shade and its own overlays.
+    * flagReportViewIds exposes Instagram's resource-id names (clips_tab, reel_viewer_root...).
+      flagIncludeNotImportantViews exposes bare containers such as video_container.
+    * canTakeScreenshot is used only by the optional "Frosted Blur" module on Android 14+: it
+      samples a tiny, blurred crop of the Instagram window as the card's backdrop. Nothing is
+      stored or transmitted.
+    * The overlay itself is a TYPE_ACCESSIBILITY_OVERLAY window, so no SYSTEM_ALERT_WINDOW.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/accessibility_service_description"
+    android:isAccessibilityTool="false"
+    android:notificationTimeout="32"
+    android:settingsActivity="com.arc.app.MainActivity"
+    tools:ignore="UnusedAttribute" />
