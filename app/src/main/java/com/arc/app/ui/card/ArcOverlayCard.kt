@@ -83,12 +83,15 @@ fun ArcOverlayCard(
                 .border(1.dp, ArcColors.Border, shape)
                 .clip(shape),
         ) {
-            val compact = maxHeight < 210.dp || maxWidth < 220.dp
-            val sliver = maxHeight < 64.dp || maxWidth < 110.dp
+            // Read the constraints here: the nested Box's scope hides BoxWithConstraintsScope.
+            val h = maxHeight
+            val w = maxWidth
+            val compact = h < 210.dp || w < 220.dp
+            val sliver = h < 64.dp || w < 110.dp
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = details.value }) {
                 when {
                     sliver -> Unit
-                    compact -> CompactLayout(title, reason, modules, telemetry, showTelemetry = maxHeight >= 120.dp)
+                    compact -> CompactLayout(title, reason, modules, telemetry, showTelemetry = h >= 120.dp)
                     else -> FullLayout(
                         title = title,
                         reason = reason,
@@ -100,7 +103,7 @@ fun ArcOverlayCard(
                         exitLabel = exitLabel,
                         onExit = onExit,
                         reserveBottom = reserveBottom,
-                        narrow = maxWidth < 300.dp,
+                        narrow = w < 300.dp,
                     )
                 }
             }
