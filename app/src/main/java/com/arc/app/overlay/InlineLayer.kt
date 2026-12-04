@@ -20,23 +20,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * In-feed covers, built to stay glued to the Reel while the feed scrolls.
- *
- * v0.2 gave every Reel its own window and moved/resized it through WindowManager at ~10 Hz:
- * each move was a WindowManager relayout, each height change re-laid out the whole card, and the
- * positions arrived in 100 ms steps ("blocky"). Here instead:
+ * In-feed covers.
  *
  *  - ONE touch-through window spans the feed viewport and never moves while you scroll.
- *  - Each card is a child view the size of the WHOLE Reel (not its visible part), so its
- *    layout never changes while it scrolls. It is moved with View.translationX/Y and trimmed
- *    to the list with View.clipBounds: RenderThread property updates, no layout, no
- *    WindowManager call.
- *  - Positions come from [sample] every display frame (InlinePoller re-reads each Reel's
- *    bounds with a single-node refresh), plus a short velocity lead to cancel the latency.
+ *  - Each card is a child view with a fixed size (so it never re-lays out while scrolling),
+ *    moved with View.translationY and trimmed with View.clipBounds to the Reel's visible part:
+ *    RenderThread property updates, no WindowManager relayout.
+ *  - Positions come from the normal scroll-driven scans (~10 Hz). Between samples each edge of
+ *    the visible rectangle is extrapolated every display frame from its own velocity (an edge
+ *    pinned at the list border has ~0 velocity), with a little overscan while moving.
  *
- * The visible bounds Instagram reports are clipped to its list, so the full Reel rectangle is
- * reconstructed: its full height is learned while it's fully visible (or estimated at 4:5),
- * and the clipped edge tells which side to anchor to.
+ * Deliberately no per-frame polling of Instagram (it made Instagram itself stutter in v0.3)
+ * and no "learned" list edges (one bad sample used to mis-clip every card).
  *
  * Main thread only.
  */
@@ -57,23 +52,25 @@ internal class InlineLayer(
         }
         var width = 0
         var left = 0
-        var fullHeight = 0
-        var estimated = true
-        var top = 0f          // full (unclipped) top edge, screen px, at [lastAt]
+        var viewHeight = 0
+        var top = 0f          // visible top edge, screen px, at [lastAt]
+        var bottom = 0f       // visible bottom edge
+        var vTop = 0f         // px per ms
+        var vBottom = 0f
         var lastAt = 0L
-        var velocity = 0f     // px per ms
         val clip = Rect()
         val visibleOnScreen = Rect()
     }
 
     private val density = context.resources.displayMetrics.density
-    private val root = FrameLayout(context)
+    // The root MUST carry the lifecycle/saved-state owners too: Compose installs its window
+    // recomposer on the window's root view and looks the owner up from there. Without this,
+    // the first in-feed card crashed the service ("ViewTreeLifecycleOwner not found") in v0.3.
+    private val root = FrameLayout(context).also(owner::attach)
     private val params = overlayParams("ARC inline", touchable = false)
     private var attached = false
     private var calibrated = false
     private val viewport = Rect()
-    private var listTop = Int.MIN_VALUE
-    private var listBottom = Int.MAX_VALUE
     private val cards = LinkedHashMap<String, Card>()
     private val pool = ArrayDeque<Card>()
 
@@ -157,28 +154,32 @@ internal class InlineLayer(
     fun onFrame(now: Long): Boolean {
         var moving = false
         for (card in cards.values) {
+            val view = card.view
+            if (card.width <= 0) {
+                view.visibility = View.INVISIBLE
+                continue
+            }
             val age = now - card.lastAt
             val fresh = age in 0..STALE_MS
-            val lead = if (fresh) min(age + LEAD_MS, MAX_LEAD_MS).toFloat() else 0f
-            val y = card.top + card.velocity * lead
-            if (fresh && abs(card.velocity) > MOVING_EPS) moving = true
+            val ext = if (fresh) min(age, HORIZON_MS).toFloat() else 0f
+            val speed = max(abs(card.vTop), abs(card.vBottom))
+            if (fresh && speed > MOVING_EPS) moving = true
+            val pad = if (fresh) min(speed * OVERSCAN_MS, MAX_PAD_PX.toFloat()) else 0f
 
-            val clipTop = max(listTop, viewport.top)
-            val clipBottom = min(listBottom, viewport.bottom)
-            val visTop = max(0, (clipTop - y).roundToInt())
-            val visBottom = min(card.fullHeight, (clipBottom - y).roundToInt())
-            val view = card.view
-            if (card.width <= 0 || visBottom <= visTop) {
+            val top = card.top + card.vTop * ext - pad
+            val bottom = card.bottom + card.vBottom * ext + pad
+            val height = (bottom - top).roundToInt().coerceAtMost(card.viewHeight)
+            if (height <= 0) {
                 view.visibility = View.INVISIBLE
                 card.visibleOnScreen.setEmpty()
                 continue
             }
             view.translationX = (card.left - viewport.left).toFloat()
-            view.translationY = y - viewport.top
-            card.clip.set(0, visTop, card.width, visBottom)
+            view.translationY = top - viewport.top
+            card.clip.set(0, 0, card.width, height)
             view.clipBounds = card.clip
             if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
-            card.visibleOnScreen.set(card.left, y.roundToInt() + visTop, card.left + card.width, y.roundToInt() + visBottom)
+            card.visibleOnScreen.set(card.left, top.roundToInt(), card.left + card.width, top.roundToInt() + height)
         }
         return moving
     }
@@ -188,68 +189,34 @@ internal class InlineLayer(
     private fun sample(card: Card, visible: Rect, at: Long) {
         if (visible.isEmpty) return
         val w = visible.width()
-        val h = visible.height()
         card.left = visible.left
-
-        // Which list edges is it touching? (listTop/Bottom are learned from earlier clipping.)
-        val touchesTop = visible.top <= max(viewport.top, listTop) + EDGE_SLOP_PX
-        val touchesBottom = visible.bottom >= min(viewport.bottom, listBottom) - EDGE_SLOP_PX
-
-        // Full height. Exact once seen clear of both edges; a known exact height only grows;
-        // first seen cut off by an edge -> estimate 4:5 until it is fully on screen.
-        var fullH = card.fullHeight
-        when {
-            fullH == 0 -> if (touchesTop || touchesBottom) {
-                fullH = max(h, (w * PORTRAIT_GUESS).roundToInt())
-                card.estimated = true
-            } else {
-                fullH = h
-                card.estimated = false
-            }
-            card.estimated && !touchesTop && !touchesBottom -> {
-                fullH = h
-                card.estimated = false
-            }
-            h > fullH -> fullH = h
-        }
-        val clipped = h < fullH - EDGE_PX
-        val clippedAtTop = when {
-            touchesTop && !touchesBottom -> true
-            touchesBottom && !touchesTop -> false
-            else -> visible.top - viewport.top < viewport.bottom - visible.bottom
-        }
-        val fullTop = if (clipped && clippedAtTop) visible.bottom - fullH else visible.top
-        if (clipped) {
-            // The cut edge is where the list ends: remember it so the card is trimmed there.
-            if (clippedAtTop) listTop = visible.top else listBottom = visible.bottom
-        }
-
-        if (w != card.width || fullH != card.fullHeight) {
+        // Fixed view size: tall enough for the visible part plus overscan, never shrinking, so
+        // scrolling never triggers a layout. Grows only when a taller Reel shows up.
+        val needed = max(visible.height(), (w * PORTRAIT_GUESS).roundToInt()) + 2 * MAX_PAD_PX
+        if (w != card.width || needed > card.viewHeight) {
             card.width = w
-            card.fullHeight = fullH
-            val lp = card.view.layoutParams
-            if (lp == null || lp.width != w || lp.height != fullH) {
-                card.view.layoutParams = FrameLayout.LayoutParams(w, fullH)
-            }
+            card.viewHeight = max(card.viewHeight, needed)
+            card.view.layoutParams = FrameLayout.LayoutParams(w, card.viewHeight)
         }
 
         val dt = at - card.lastAt
-        val newTop = fullTop.toFloat()
-        card.velocity = if (card.lastAt > 0L && dt in MIN_DT_MS..MAX_DT_MS) {
-            val v = (newTop - card.top) / dt
-            card.velocity + (v - card.velocity) * SMOOTHING
+        val newTop = visible.top.toFloat()
+        val newBottom = visible.bottom.toFloat()
+        if (card.lastAt > 0L && dt in MIN_DT_MS..MAX_DT_MS) {
+            card.vTop += ((newTop - card.top) / dt - card.vTop) * SMOOTHING
+            card.vBottom += ((newBottom - card.bottom) / dt - card.vBottom) * SMOOTHING
         } else {
-            0f
+            card.vTop = 0f
+            card.vBottom = 0f
         }
         card.top = newTop
+        card.bottom = newBottom
         card.lastAt = at
     }
 
     private fun setViewport(r: Rect) {
         if (r == viewport) return
         viewport.set(r)
-        listTop = Int.MIN_VALUE
-        listBottom = Int.MAX_VALUE
         if (writeWindowGeometry()) relayout()
         placeDock()
     }
@@ -305,11 +272,9 @@ internal class InlineLayer(
     private fun obtain(spec: OverlaySpec, frost: FrostMode): Card {
         val card = pool.removeFirstOrNull()?.also {
             it.spec = spec
-            it.width = 0
-            it.fullHeight = 0
-            it.estimated = true
             it.lastAt = 0L
-            it.velocity = 0f
+            it.vTop = 0f
+            it.vBottom = 0f
         } ?: Card(spec, frost).also { root.addView(it.view, FrameLayout.LayoutParams(1, 1)) }
         card.view.visibility = View.INVISIBLE
         return card
@@ -382,16 +347,16 @@ internal class InlineLayer(
 
     private companion object {
         const val POOL_SIZE = 3
-        const val EDGE_PX = 2
-        const val EDGE_SLOP_PX = 6
         const val PORTRAIT_GUESS = 1.25f // Instagram crops feed Reels to 4:5
-        const val MIN_DT_MS = 4L
-        const val MAX_DT_MS = 250L
-        const val SMOOTHING = 0.55f
-        /** Samples are ~1 frame old when drawn; lead by that much. */
-        const val LEAD_MS = 12L
-        const val MAX_LEAD_MS = 48L
-        const val STALE_MS = 140L
+        const val MIN_DT_MS = 8L
+        const val MAX_DT_MS = 300L
+        const val SMOOTHING = 0.6f
+        /** How far ahead of the last sample an edge may be extrapolated. */
+        const val HORIZON_MS = 120L
+        const val STALE_MS = 220L
+        /** Extra cover on both edges while moving (speed x this), capped. */
+        const val OVERSCAN_MS = 35f
+        const val MAX_PAD_PX = 90
         const val MOVING_EPS = 0.02f
         const val DOCK_W_DP = 172
         const val DOCK_H_DP = 84

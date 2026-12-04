@@ -18,7 +18,7 @@ android {
         // the dashboard footer shows which build you're on.
         val build = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toIntOrNull() ?: 1
         versionCode = build
-        versionName = "0.2.$build"
+        versionName = "0.4.$build"
     }
 
     signingConfigs {

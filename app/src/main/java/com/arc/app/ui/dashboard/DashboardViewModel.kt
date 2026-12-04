@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.arc.app.ArcGraph
 import com.arc.app.core.data.ArcRepository
+import com.arc.app.core.diag.Diagnostics
 import com.arc.app.core.model.AppState
 import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
@@ -48,7 +49,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         resumes,
     ) { enabled, running, _ -> Triple(enabled, running, environmentChecks()) }
 
-    private data class EnvChecks(val installed: Boolean, val audio: Boolean, val bubble: Boolean)
+    private data class EnvChecks(val installed: Boolean, val audio: Boolean, val bubble: Boolean, val crashed: Boolean)
 
     val state: StateFlow<AppState> = combine(
         repo.settings,
@@ -65,6 +66,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
             audioCaptureGranted = checks.audio,
             telemetry = telemetry,
             shortcutBubbleOn = checks.bubble,
+            crashed = checks.crashed,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AppState())
 
@@ -103,6 +105,23 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { repo.updateEmergencyConfig(enabled, minutes, usesPerDay) }
     }
 
+    /** Debug report for the clipboard. Copying it also clears the "crashed" banner. */
+    fun buildReport(): String {
+        val s = state.value
+        val extra = buildString {
+            append("service enabled=").append(s.serviceEnabled).append(" running=").append(s.serviceRunning).append('\n')
+            append("modules ").append(s.settings.modules).append('\n')
+            append("youtube ").append(s.settings.youtubeMode).append(" topics=").append(s.settings.study.topics.size).append('\n')
+            s.settings.policies.forEach { (k, p) -> append("policy ").append(k.storageId).append('=').append(p.mode).append('\n') }
+            append("emergency ").append(s.settings.emergency).append('\n')
+            append("usage ").append(s.usage.millis.mapKeys { it.key.storageId }).append('\n')
+        }
+        val text = Diagnostics.report(getApplication(), extra)
+        Diagnostics.clearCrash()
+        onResume()
+        return text
+    }
+
     fun startEmergency() {
         viewModelScope.launch { repo.startEmergency() }
     }
@@ -128,6 +147,7 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
             installed = installed,
             audio = graph.audio.hasCaptureGrant(),
             bubble = AccessibilityStatus.isShortcutButtonOn(app),
+            crashed = Diagnostics.hasCrash(),
         )
     }
 }

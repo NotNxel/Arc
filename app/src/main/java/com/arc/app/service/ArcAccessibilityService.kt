@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.arc.app.ArcGraph
 import com.arc.app.BuildConfig
+import com.arc.app.core.diag.Diagnostics
 import com.arc.app.core.model.ArcSettings
 import com.arc.app.core.time.LocalDay
 import com.arc.app.engine.Detection
@@ -78,7 +79,6 @@ class ArcAccessibilityService : AccessibilityService() {
     private lateinit var overlays: OverlayController
     private lateinit var meter: UsageMeter
     private lateinit var silencer: MediaSilencer
-    private lateinit var poller: InlinePoller
     private lateinit var power: PowerManager
     private lateinit var keyguard: KeyguardManager
     private var backdrops: BackdropSampler? = null
@@ -132,8 +132,6 @@ class ArcAccessibilityService : AccessibilityService() {
             onEmergency = { graph.appScope.launch { graph.repository.startEmergency() } }
         }
         overlays = OverlayController(this, wm, env)
-        poller = InlinePoller(::onInlineSamples)
-        overlays.frameListener = { now -> poller.poll(now) }
         meter = UsageMeter(graph.repository, graph.appScope, graph.liveTelemetry, SystemClock.elapsedRealtime())
         if (Build.VERSION.SDK_INT >= 34) {
             backdrops = BackdropSampler(this) { crops -> env.backdrops.value = env.backdrops.value + crops }
@@ -153,12 +151,14 @@ class ArcAccessibilityService : AccessibilityService() {
         scope.launch { meter.load() }
         scope.launch {
             graph.repository.settings.collect { next ->
-                val frostChanged = next.modules.frostedGlass != settings.modules.frostedGlass
-                settings = next
-                env.modules.value = next.modules
-                publishEmergency()
-                if (frostChanged) env.backdrops.value = emptyMap()
-                render()
+                guard("settings") {
+                    val frostChanged = next.modules.frostedGlass != settings.modules.frostedGlass
+                    settings = next
+                    env.modules.value = next.modules
+                    publishEmergency()
+                    if (frostChanged) env.backdrops.value = emptyMap()
+                    render()
+                }
             }
         }
         scope.launch { scanLoop() }
@@ -171,6 +171,23 @@ class ArcAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!connected || event == null) return
+        guard("event") { handleEvent(event) }
+    }
+
+    /**
+     * Runs [block], recording any failure instead of letting it kill the service. A crashed
+     * accessibility service is switched off by Android until the user re-enables it, which
+     * looks exactly like "ARC stopped blocking".
+     */
+    private inline fun guard(where: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: RuntimeException) {
+            Diagnostics.recordError(where, e)
+        }
+    }
+
+    private fun handleEvent(event: AccessibilityEvent) {
         val fromTarget = TargetRegistry.isTarget(event.packageName)
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ->
@@ -229,7 +246,6 @@ class ArcAccessibilityService : AccessibilityService() {
             } catch (_: IllegalArgumentException) {
             }
             overlays.destroy()
-            poller.shutdown()
             backdrops?.shutdown()
             scope.cancel()
             scanDispatcher.close()
@@ -297,9 +313,14 @@ class ArcAccessibilityService : AccessibilityService() {
             val withContent = kind != ScanKind.TRACK || now - lastContentKeysAt >= CONTENT_KEYS_INTERVAL_MS
             if (withContent) lastContentKeysAt = now
             val previous = current
-            val result = withContext(scanDispatcher) { scan(kind, withContent, previous) }
+            val result = try {
+                withContext(scanDispatcher) { scan(kind, withContent, previous) }
+            } catch (e: RuntimeException) {
+                Diagnostics.recordError("scan", e)
+                ScanResult.Unavailable
+            }
             lastScanDoneAt = SystemClock.uptimeMillis()
-            apply(result)
+            guard("apply") { apply(result) }
             if (pendingFull || pendingProbe) wakeLater(untilScrollSettles(SystemClock.uptimeMillis()))
         }
     }
@@ -347,12 +368,12 @@ class ArcAccessibilityService : AccessibilityService() {
                 }
             }
         } catch (e: RuntimeException) {
-            Log.w(TAG, "detect failed", e)
+            Diagnostics.recordError("detect", e)
             return ScanResult.Unavailable
         }
-        if (BuildConfig.DEBUG) {
-            Log.d(SCAN_TAG, "$label ${SystemClock.uptimeMillis() - started}ms ${detection.debugLabel}")
-        }
+        val took = SystemClock.uptimeMillis() - started
+        Diagnostics.recordScan(label, took, detection.debugLabel)
+        if (BuildConfig.DEBUG) Log.d(SCAN_TAG, "$label ${took}ms ${detection.debugLabel}")
         return ScanResult.OnTarget(
             TargetScan(engine.target, ctx.windowId, bounds, ctx.safeArea, detection, scannedAt = SystemClock.uptimeMillis()),
         )
@@ -386,13 +407,16 @@ class ArcAccessibilityService : AccessibilityService() {
         peek.clear()
         meter.onForeground(null, SystemClock.elapsedRealtime())
         overlays.clear()
-        poller.track(emptyMap())
         lastShownKeys = emptySet()
         silencer.update(silence = false, newCardAppeared = false)
     }
 
     private fun render() {
         if (!connected) return
+        guard("render") { renderNow() }
+    }
+
+    private fun renderNow() {
         val scan = current
         if (scan == null) {
             overlays.clear()
@@ -410,33 +434,10 @@ class ArcAccessibilityService : AccessibilityService() {
         )
         overlays.render(specs)
 
-        // Poll exactly the Reels that have a card.
-        val shownInline = overlays.inlineKeys
-        poller.track(
-            scan.detection.inline
-                .filter { it.key in shownInline }
-                .mapNotNull { region -> region.node?.let { region.key to it } }
-                .toMap(),
-        )
-
         val keys = overlays.visibleKeys
         val newCard = (keys - lastShownKeys).any { it != BlockPolicy.BADGE_KEY }
         lastShownKeys = keys
         silencer.update(silence = settings.modules.silenceMedia && overlays.isCovering, newCardAppeared = newCard)
-    }
-
-    /** Per-frame Reel positions from [InlinePoller]. */
-    private fun onInlineSamples(samples: Map<String, Rect?>, at: Long) {
-        if (!connected) return
-        overlays.inlineSamples(samples, at)
-        val gone = samples.filterValues { it == null }.keys
-        val scan = current ?: return
-        if (gone.isNotEmpty()) {
-            // Drop Reels that left the screen from the current picture so the next render
-            // doesn't bring their cards back before the next scan.
-            current = scan.copy(detection = scan.detection.copy(inline = scan.detection.inline.filterNot { it.key in gone }))
-            render()
-        }
     }
 
     private fun badgeBounds(safe: Rect): Rect {
@@ -462,6 +463,14 @@ class ArcAccessibilityService : AccessibilityService() {
         var wasEmergency = false
         while (scope.isActive) {
             delay(TICK_MS)
+            guard("tick") { wasEmergency = tick(wasEmergency) }
+        }
+    }
+
+    /** One second of housekeeping. Returns the new "emergency active" state. */
+    private fun tick(wasEmergencyBefore: Boolean): Boolean {
+        var wasEmergency = wasEmergencyBefore
+        run {
             val present = isUserPresent()
             if (!present && current != null) leaveTarget()
             meter.tick(SystemClock.elapsedRealtime(), present)
@@ -470,7 +479,7 @@ class ArcAccessibilityService : AccessibilityService() {
                 wasEmergency = emergency
                 publishEmergency() // pass ended: refresh uses-left on the card
             }
-            val scan = current ?: continue
+            val scan = current ?: return wasEmergency
             render() // a timed limit may have just run out, or the emergency pass ended
             if (SystemClock.uptimeMillis() - lastScanDoneAt > SAFETY_SCAN_MS) requestFull()
             backdrops?.maybeSample(
@@ -479,6 +488,7 @@ class ArcAccessibilityService : AccessibilityService() {
                 regions = overlays.liveRegions { it == FrostMode.CONTEXT },
             )
         }
+        return wasEmergency
     }
 
     private fun isUserPresent(): Boolean = power.isInteractive && !keyguard.isKeyguardLocked

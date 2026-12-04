@@ -216,4 +216,6 @@ data class AppState(
     val telemetry: SessionTelemetry = SessionTelemetry(),
     /** Android's floating accessibility button is showing ARC's icon on every screen. */
     val shortcutBubbleOn: Boolean = false,
+    /** ARC crashed since the report was last copied. */
+    val crashed: Boolean = false,
 )

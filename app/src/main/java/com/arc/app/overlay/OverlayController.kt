@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.WindowManager
 import androidx.annotation.MainThread
+import com.arc.app.core.diag.Diagnostics
 
 /**
  * Diffs the desired [OverlaySpec]s against what is on screen.
@@ -31,9 +32,6 @@ class OverlayController(
     private var frameScheduled = false
     private var keepFramesUntil = 0L
     private var calibration = Point(0, 0)
-
-    /** Called on every display frame while frames are running (the service polls Reels here). */
-    var frameListener: ((Long) -> Unit)? = null
 
     val isShowing: Boolean get() = windows.isNotEmpty() || !inline.isEmpty
 
@@ -88,15 +86,7 @@ class OverlayController(
         if (!inline.isEmpty) scheduleFrame()
     }
 
-    /** Fresh per-frame Reel bounds from the poller. Null = that Reel left the screen. */
-    fun inlineSamples(samples: Map<String, Rect?>, at: Long) {
-        for ((key, rect) in samples) {
-            if (rect == null) inline.remove(key) else inline.sample(key, rect, at)
-        }
-        if (inline.isEmpty) env.setOverlaysVisible(isShowing)
-    }
-
-    /** Keep the frame loop (and so polling) running until [until] (uptime ms). */
+    /** Keep the per-frame extrapolation running until [until] (uptime ms), e.g. during a fling. */
     fun keepFramesUntil(until: Long) {
         if (until > keepFramesUntil) keepFramesUntil = until
         if (!inline.isEmpty) scheduleFrame()
@@ -154,8 +144,12 @@ class OverlayController(
     private val frameCallback = Choreographer.FrameCallback {
         frameScheduled = false
         val now = SystemClock.uptimeMillis()
-        frameListener?.invoke(now)
-        val moving = inline.onFrame(now)
+        val moving = try {
+            inline.onFrame(now)
+        } catch (e: RuntimeException) {
+            Diagnostics.recordError("inline.onFrame", e)
+            false
+        }
         if (!inline.isEmpty && (moving || now < keepFramesUntil)) scheduleFrame()
     }
 }

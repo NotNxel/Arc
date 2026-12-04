@@ -4,13 +4,19 @@ import android.app.Application
 import android.content.Context
 import com.arc.app.core.data.ArcRepository
 import com.arc.app.core.audio.AudioPulse
+import com.arc.app.core.diag.Diagnostics
 import com.arc.app.core.model.SessionTelemetry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
-class ArcApp : Application()
+class ArcApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Diagnostics.install(this)
+    }
+}
 
 /**
  * Tiny service locator shared by the dashboard and the accessibility service (same process).
