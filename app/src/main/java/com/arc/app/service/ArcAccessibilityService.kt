@@ -98,6 +98,7 @@ class ArcAccessibilityService : AccessibilityService() {
     private var lastContentKeysAt = 0L
     private var lastScanDoneAt = 0L
     private var settleJob: Job? = null
+    private var kickJob: Job? = null
     private var delayedWake: Job? = null
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -202,12 +203,17 @@ class ArcAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (fromTarget) {
-                lastScrollAt = SystemClock.uptimeMillis()
+                val now = SystemClock.uptimeMillis()
+                val fromRest = now - lastScrollAt > SCROLL_ACTIVE_MS
+                lastScrollAt = now
                 // Follow the covered Reels at display rate for as long as the feed moves.
                 overlays.keepFramesUntil(lastScrollAt + KEEP_FRAMES_MS)
                 if (peek.onScroll(lastScrollAt)) render()
                 pendingTrack = true
                 wake.trySend(Unit)
+                // A scroll starting from rest: one extra cheap track shortly after, so the
+                // covers learn the feed's speed within ~50 ms instead of a full event interval.
+                if (fromRest && overlays.inlineKeys.isNotEmpty()) scheduleKick()
                 scheduleSettle()
             }
 
@@ -265,6 +271,15 @@ class ArcAccessibilityService : AccessibilityService() {
         settleJob = scope.launch {
             delay(SETTLE_MS)
             requestFull()
+        }
+    }
+
+    private fun scheduleKick() {
+        kickJob?.cancel()
+        kickJob = scope.launch {
+            delay(KICK_TRACK_MS)
+            pendingTrack = true
+            wake.trySend(Unit)
         }
     }
 
@@ -516,6 +531,7 @@ class ArcAccessibilityService : AccessibilityService() {
         const val SETTLE_MS = 260L
         const val SCROLL_ACTIVE_MS = 250L
         const val KEEP_FRAMES_MS = 500L
+        const val KICK_TRACK_MS = 45L
         const val TICK_MS = 1_000L
         const val SAFETY_SCAN_MS = 3_000L
         const val BADGE_W_DP = 214

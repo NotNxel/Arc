@@ -89,6 +89,7 @@ class OverlayController(
     /** Keep the per-frame extrapolation running until [until] (uptime ms), e.g. during a fling. */
     fun keepFramesUntil(until: Long) {
         if (until > keepFramesUntil) keepFramesUntil = until
+        inline.noteScroll(SystemClock.uptimeMillis())
         if (!inline.isEmpty) scheduleFrame()
     }
 

@@ -1,11 +1,7 @@
 package com.arc.app.ui.card
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
-import com.arc.app.ui.theme.ArcColors
+import com.arc.app.overlay.INLINE_BLEED_DP
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -53,28 +49,23 @@ fun OverlayWindowContent(state: OverlayWindowState, env: OverlayEnvironment) {
         modifier = Modifier.fillMaxSize(),
         inset = if (inline) 6.dp else 10.dp,
         cornerRadius = if (inline) 14.dp else 28.dp,
-        reserveBottom = 0.dp,
+        // In-feed cards: the touchable peek ring is a separate small window placed over the
+        // card's bottom while the feed is still, so keep that space clear.
+        reserveBottom = if (inline && modules.holdToPeek) 72.dp else 0.dp,
         emergency = emergency,
         onEmergency = env.onEmergency,
+        bleed = if (inline) INLINE_BLEED_DP.dp else 0.dp,
     )
 }
 
 /**
- * The small touchable dock above Instagram's bottom bar that carries the hold-to-peek ring for
- * in-feed cards (the cards themselves let touches through so the feed scrolls). It peeks the
- * card that is most on screen.
+ * The hold-to-peek ring for an in-feed card. It lives in its own small touchable window (the
+ * card itself lets touches through so the feed scrolls), placed over the card's bottom while
+ * the feed is still. Transparent background: it looks like part of the card.
  */
 @Composable
-fun PeekDockContent(onPeek: () -> Unit) {
-    val shape = RoundedCornerShape(22.dp)
-    Box(
-        Modifier
-            .fillMaxSize()
-            .clip(shape)
-            .background(ArcColors.Base.copy(alpha = 0.92f))
-            .border(1.dp, ArcColors.Border, shape),
-        contentAlignment = Alignment.Center,
-    ) {
-        PeekRing(onPeek = onPeek, ringSize = 36.dp)
+fun PeekHandleContent(onPeek: () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        PeekRing(onPeek = onPeek)
     }
 }

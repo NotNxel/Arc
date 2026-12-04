@@ -79,6 +79,8 @@ fun ArcOverlayCard(
     underlay: (@Composable () -> Unit)? = null,
     emergency: EmergencyUi? = null,
     onEmergency: () -> Unit = {},
+    /** Slab-only margin above and below the bordered card (in-feed cards use it as bleed). */
+    bleed: Dp = 0.dp,
 ) {
     val details = remember { Animatable(0f) }
     LaunchedEffect(Unit) { details.animateTo(1f, tween(220)) }
@@ -88,7 +90,7 @@ fun ArcOverlayCard(
         BoxWithConstraints(
             Modifier
                 .fillMaxSize()
-                .padding(inset)
+                .padding(horizontal = inset, vertical = inset + bleed)
                 .border(1.dp, ArcColors.Border, shape)
                 .clip(shape),
         ) {
