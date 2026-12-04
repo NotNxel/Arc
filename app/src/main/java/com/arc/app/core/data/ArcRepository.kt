@@ -16,6 +16,9 @@ import com.arc.app.core.model.EmergencyPass
 import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.PolicyKey
+import com.arc.app.core.model.StudySettings
+import com.arc.app.core.model.Surface
+import com.arc.app.core.model.YouTubeMode
 import com.arc.app.core.model.SurfacePolicy
 import com.arc.app.core.model.TargetCatalog
 import com.arc.app.core.time.LocalDay
@@ -67,6 +70,26 @@ class ArcRepository(context: Context) {
             p[modeKey(key)] = LimitMode.CUSTOM.storageKey
             p[lastActiveKey(key)] = LimitMode.CUSTOM.storageKey
         }
+    }
+
+    /**
+     * YouTube's mode. Whole-app is enforced through the YouTube FULL_APP policy, so choosing
+     * it switches that policy on (to its last limit, hard block by default) and leaving it
+     * switches the policy off.
+     */
+    suspend fun setYouTubeMode(mode: YouTubeMode) {
+        val fullApp = PolicyKey(TargetCatalog.YOUTUBE_PACKAGE, Surface.FULL_APP)
+        store.edit { p ->
+            p[KEY_YT_MODE] = mode.storageKey
+            val current = readPolicy(p, fullApp)
+            p[modeKey(fullApp)] =
+                (if (mode == YouTubeMode.WHOLE_APP) current.lastActiveMode else LimitMode.OFF).storageKey
+        }
+    }
+
+    suspend fun setStudyTopics(topics: List<String>) {
+        val clean = topics.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        store.edit { it[KEY_STUDY_TOPICS] = clean.joinToString("\n") }
     }
 
     suspend fun setAllowReelsFromChats(allowed: Boolean) {
@@ -146,6 +169,12 @@ class ArcRepository(context: Context) {
             modules = readModules(p),
             emergency = readEmergency(p),
             allowReelsFromChats = p[KEY_REELS_FROM_CHATS] ?: false,
+            youtubeMode = YouTubeMode.fromKey(p[KEY_YT_MODE]) ?: YouTubeMode.OFF,
+            study = p[KEY_STUDY_TOPICS]
+                ?.split('\n')
+                ?.filter { it.isNotBlank() }
+                ?.let { StudySettings(topics = it) }
+                ?: StudySettings(),
         )
     }
 
@@ -199,6 +228,8 @@ class ArcRepository(context: Context) {
         private val KEY_FROST = booleanPreferencesKey("module.frost")
         private val KEY_SILENCE = booleanPreferencesKey("module.silence")
         private val KEY_REELS_FROM_CHATS = booleanPreferencesKey("reels_from_chats")
+        private val KEY_YT_MODE = stringPreferencesKey("youtube.mode")
+        private val KEY_STUDY_TOPICS = stringPreferencesKey("study.topics")
         private val KEY_EMERGENCY_ON = booleanPreferencesKey("emergency.enabled")
         private val KEY_EMERGENCY_MIN = intPreferencesKey("emergency.minutes")
         private val KEY_EMERGENCY_USES = intPreferencesKey("emergency.uses_per_day")

@@ -1,6 +1,8 @@
-# ARC — focus shield for Instagram
+# ARC — focus shield for Instagram and YouTube
 
-ARC is an Android app (Kotlin + Jetpack Compose) that covers specific Instagram surfaces (Reels, Stories, DMs, or the whole app) with a dark, dot-matrix overlay card. It uses an `AccessibilityService` and `TYPE_ACCESSIBILITY_OVERLAY` windows, so it doesn't need the "Display over other apps" permission.
+ARC is an Android app (Kotlin + Jetpack Compose) that covers specific Instagram surfaces (Reels, Stories, DMs, or the whole app) with a dark, dot-matrix overlay card. YouTube has two modes:
+* **Study only:** Shorts and the Home feed are covered, search works, and a video plays only if its title or channel matches one of your study topics.
+* **Whole app:** blocked right away or after a daily limit. It uses an `AccessibilityService` and `TYPE_ACCESSIBILITY_OVERLAY` windows, so it doesn't need the "Display over other apps" permission.
 
 ## Build & install
 
@@ -57,7 +59,18 @@ ui/dotmatrix/…                  5×7 font, DotMatrixText, DotMatrixClock, DotP
 ui/dashboard/…                  dashboard, live preview, limit chips
 ```
 
-**Adding YouTube Shorts:** add `TargetCatalog.YOUTUBE` to `TargetCatalog.all`, then add `YouTubeShortsRuleEngine()` to `TargetRegistry.engines`. The dashboard, timers and overlay pick it up automatically. Confirm the ids first (see below).
+**How feed covers stay glued to Reels:**
+* All in-feed cards live in one touch-through window that spans the feed, and that window never moves (`overlay/InlineLayer.kt`).
+* Each card is the size of the whole Reel, so its layout never changes. It moves only via `View.translationY` and is trimmed with `View.clipBounds`. Those are RenderThread property updates, with no WindowManager relayout.
+* While the feed moves, `service/InlinePoller.kt` re-reads each covered Reel's bounds with a single-node `refresh()`. It does this every display frame (capped at 60 Hz) on its own thread, and adds a short velocity lead.
+
+**YouTube** (`engine/youtube/`) tells apart:
+* the Shorts player
+* a watch page (`watch_player` + `watch_panel`; the first lines of the panel are read for the study check)
+* Home / Subscriptions (logo + `results` list)
+* search, which is allowed
+
+Adding another app = a `TargetApp` in `TargetCatalog` + an engine in `TargetRegistry`.
 
 **Performance:** each id lookup is an IPC that runs on Instagram's UI thread, so lookups are rationed in three tiers:
 * **Track** (1–2 lookups) on every scroll event.

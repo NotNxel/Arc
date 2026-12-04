@@ -36,24 +36,36 @@ object TargetCatalog {
         ),
     )
 
-    /** Not enabled yet; see engine/youtube/YouTubeShortsRuleEngine.kt. */
+    const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+
+    /**
+     * YouTube is driven by [YouTubeMode] rather than per-surface chips: Study-only covers
+     * SHORT_VIDEO, FEED and non-study VIDEO; Whole-app uses the FULL_APP policy.
+     */
     val YOUTUBE = TargetApp(
-        packageName = "com.google.android.youtube",
+        packageName = YOUTUBE_PACKAGE,
         displayName = "YouTube",
         surfaces = listOf(
             SurfaceSpec(Surface.SHORT_VIDEO, "SHORTS", "The Shorts player"),
-            SurfaceSpec(Surface.FULL_APP, "FULL APP", "Master lock for everything in YouTube"),
+            SurfaceSpec(Surface.FEED, "HOME FEED", "Home and Subscriptions recommendations"),
+            SurfaceSpec(Surface.VIDEO, "VIDEO", "A video's watch page"),
+            SurfaceSpec(Surface.FULL_APP, "FULL APP", "Everything in YouTube"),
         ),
     )
 
-    val all: List<TargetApp> = listOf(INSTAGRAM)
+    val all: List<TargetApp> = listOf(INSTAGRAM, YOUTUBE)
 
     fun byPackage(packageName: String): TargetApp? = all.firstOrNull { it.packageName == packageName }
 
-    fun defaultPolicy(key: PolicyKey): SurfacePolicy = when (key.surface) {
-        Surface.SHORT_VIDEO -> SurfacePolicy(LimitMode.MIN_15, LimitMode.MIN_15)
-        Surface.STORIES -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_15)
-        Surface.MESSAGES -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_30)
-        Surface.FULL_APP -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_30)
+    fun defaultPolicy(key: PolicyKey): SurfacePolicy {
+        // YouTube starts fully off; its Whole-app mode switches FULL_APP on when chosen.
+        if (key.packageName == YOUTUBE_PACKAGE) return SurfacePolicy(LimitMode.OFF, LimitMode.HARD_BLOCK)
+        return when (key.surface) {
+            Surface.SHORT_VIDEO -> SurfacePolicy(LimitMode.MIN_15, LimitMode.MIN_15)
+            Surface.STORIES -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_15)
+            Surface.MESSAGES -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_30)
+            Surface.FEED, Surface.VIDEO -> SurfacePolicy(LimitMode.OFF, LimitMode.HARD_BLOCK)
+            Surface.FULL_APP -> SurfacePolicy(LimitMode.OFF, LimitMode.MIN_30)
+        }
     }
 }

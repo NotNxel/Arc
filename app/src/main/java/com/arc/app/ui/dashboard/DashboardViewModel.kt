@@ -12,6 +12,7 @@ import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.PolicyKey
 import com.arc.app.core.model.TargetCatalog
+import com.arc.app.core.model.YouTubeMode
 import com.arc.app.core.time.LocalDay
 import com.arc.app.core.util.AccessibilityStatus
 import kotlinx.coroutines.delay
@@ -84,6 +85,14 @@ class DashboardViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setCustomMinutes(key: PolicyKey, minutes: Int) {
         viewModelScope.launch { repo.setCustomMinutes(key, minutes) }
+    }
+
+    fun setYouTubeMode(mode: YouTubeMode) {
+        viewModelScope.launch { repo.setYouTubeMode(mode) }
+    }
+
+    fun setStudyTopics(topics: List<String>) {
+        viewModelScope.launch { repo.setStudyTopics(topics) }
     }
 
     fun setAllowReelsFromChats(allowed: Boolean) {

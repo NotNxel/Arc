@@ -8,7 +8,45 @@ enum class Surface(val storageKey: String) {
     SHORT_VIDEO("short_video"),
     STORIES("stories"),
     MESSAGES("messages"),
+    /** An algorithmic feed (YouTube Home / Subscriptions). */
+    FEED("feed"),
+    /** A regular video's watch page (YouTube). */
+    VIDEO("video"),
     FULL_APP("full_app"),
+}
+
+/** How ARC treats YouTube. */
+enum class YouTubeMode(val storageKey: String) {
+    OFF("off"),
+
+    /** Shorts and the Home feed are covered; videos open only if they match a study topic. */
+    STUDY_ONLY("study"),
+
+    /** The whole app, with the Full-app limit chips (time limit or hard block). */
+    WHOLE_APP("app");
+
+    companion object {
+        fun fromKey(key: String?): YouTubeMode? = entries.firstOrNull { it.storageKey == key }
+    }
+}
+
+/**
+ * Study topics for YouTube's Study-only mode. A video is allowed when its title, channel or
+ * the text around them on the watch page contains any topic as a whole word or phrase.
+ */
+data class StudySettings(
+    val topics: List<String> = DEFAULT_TOPICS,
+) {
+    companion object {
+        val DEFAULT_TOPICS = listOf(
+            "lecture", "lectures", "tutorial", "course", "class", "lesson", "explained", "how to",
+            "math", "physics", "chemistry", "biology", "engineering", "programming", "coding",
+            "python", "java", "kotlin", "c++", "embedded", "electronics", "data structures",
+            "algorithms", "machine learning", "statistics", "calculus", "linear algebra",
+            "gre", "toefl", "ielts", "jlpt", "japanese", "nptel", "mit opencourseware",
+            "khan academy", "freecodecamp", "crash course", "study with me",
+        )
+    }
 }
 
 /** The dashboard chips. CUSTOM uses [SurfacePolicy.customMinutes]. */
@@ -104,6 +142,8 @@ data class ArcSettings(
     val emergency: EmergencyPass = EmergencyPass(),
     /** Reels a friend sends in DMs count as DMs instead of Reels. Off = they are blocked as Reels. */
     val allowReelsFromChats: Boolean = false,
+    val youtubeMode: YouTubeMode = YouTubeMode.OFF,
+    val study: StudySettings = StudySettings(),
 ) {
     fun policy(key: PolicyKey): SurfacePolicy =
         policies[key] ?: TargetCatalog.defaultPolicy(key)

@@ -6,6 +6,8 @@ import com.arc.app.core.model.BlockStatus
 import com.arc.app.core.model.DailyUsage
 import com.arc.app.core.model.Surface
 import com.arc.app.core.model.TargetApp
+import com.arc.app.core.model.TargetCatalog
+import com.arc.app.core.model.YouTubeMode
 import com.arc.app.engine.Detection
 import com.arc.app.overlay.ExitAction
 import com.arc.app.overlay.OverlayKind
@@ -18,7 +20,34 @@ internal data class TargetScan(
     val windowBounds: Rect,
     val safeArea: Rect,
     val detection: Detection,
+    /** `SystemClock.uptimeMillis()` when the scan measured its bounds. */
+    val scannedAt: Long = 0L,
 )
+
+/** Study-only topic matching: whole words / phrases, case-insensitive. */
+internal object StudyMatcher {
+
+    /** True/false, or null when there was no text to judge. */
+    fun matches(text: String?, topics: List<String>): Boolean? {
+        if (text.isNullOrBlank()) return null
+        val haystack = text.lowercase()
+        return topics.any { containsPhrase(haystack, it.trim().lowercase()) }
+    }
+
+    private fun containsPhrase(text: String, phrase: String): Boolean {
+        if (phrase.isEmpty()) return false
+        var from = 0
+        while (true) {
+            val i = text.indexOf(phrase, from)
+            if (i < 0) return false
+            val before = if (i == 0) ' ' else text[i - 1]
+            val end = i + phrase.length
+            val after = if (end >= text.length) ' ' else text[end]
+            if (!before.isLetterOrDigit() && !after.isLetterOrDigit()) return true
+            from = i + 1
+        }
+    }
+}
 
 /**
  * Pure function from (what's on screen, settings, today's usage, peeks) to overlay windows.
@@ -97,6 +126,9 @@ internal object BlockPolicy {
             )
         }
 
+        // YouTube is mode-driven (Study-only), not per-surface chips.
+        if (target.packageName == TargetCatalog.YOUTUBE_PACKAGE) return planYouTubeStudy(scan, det, settings, peek)
+
         // 2. The full-screen surface the user is on.
         val primary = det.primary
         if (primary != null) {
@@ -134,7 +166,46 @@ internal object BlockPolicy {
                     exit = ExitAction.NONE,
                     fullBleed = false,
                     windowId = scan.windowId,
+                    viewport = det.feedViewport?.let(::Rect),
+                    sampledAt = scan.scannedAt,
                 )
             }
+    }
+
+    private fun planYouTubeStudy(
+        scan: TargetScan,
+        det: Detection,
+        settings: ArcSettings,
+        peek: PeekLedger,
+    ): List<OverlaySpec> {
+        if (settings.youtubeMode != YouTubeMode.STUDY_ONLY) return emptyList()
+        val primary = det.primary ?: return emptyList()
+        val cover = det.primaryCover ?: return emptyList()
+        val reason = when (primary) {
+            Surface.SHORT_VIDEO -> "STUDY MODE // NO SHORTS"
+            Surface.FEED -> "STUDY MODE // SEARCH WHAT YOU NEED"
+            Surface.VIDEO -> when (StudyMatcher.matches(det.watchText, settings.study.topics)) {
+                true -> return emptyList()
+                false -> "NOT ON YOUR STUDY LIST"
+                null -> "CHECKING THIS VIDEO..."
+            }
+            else -> return emptyList()
+        }
+        val key = surfaceKey(scan.target, primary)
+        if (peek.isPeeked(key)) return emptyList()
+        return listOf(
+            OverlaySpec(
+                key = key,
+                kind = OverlayKind.SURFACE,
+                surface = primary,
+                bounds = Rect(cover),
+                title = scan.target.spec(primary)?.label ?: primary.name,
+                reason = reason,
+                // On the feed, search and the bottom bar stay usable, so no exit button.
+                exit = if (primary == Surface.FEED) ExitAction.NONE else ExitAction.BACK,
+                fullBleed = !det.primaryAboveNav,
+                windowId = scan.windowId,
+            ),
+        )
     }
 }

@@ -25,11 +25,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,7 +47,9 @@ import com.arc.app.ArcGraph
 import com.arc.app.BuildConfig
 import com.arc.app.core.model.AppState
 import com.arc.app.core.model.EmergencyPass
+import com.arc.app.core.model.StudySettings
 import com.arc.app.core.model.Surface
+import com.arc.app.core.model.YouTubeMode
 import com.arc.app.core.model.LimitMode
 import com.arc.app.core.model.OverlayModules
 import com.arc.app.core.model.SurfacePolicy
@@ -121,6 +127,20 @@ fun DashboardScreen(vm: DashboardViewModel = viewModel()) {
             Spacer(Modifier.height(10.dp))
         }
         item {
+            val ytFull = TargetCatalog.YOUTUBE.key(Surface.FULL_APP)
+            SectionLabel("YOUTUBE")
+            YouTubeBlock(
+                mode = state.settings.youtubeMode,
+                fullApp = state.settings.policy(ytFull),
+                usedMillis = state.usage.used(ytFull),
+                topics = state.settings.study.topics,
+                onMode = vm::setYouTubeMode,
+                onLimit = { m -> if (m == LimitMode.OFF) vm.setYouTubeMode(YouTubeMode.OFF) else vm.setMode(ytFull, m) },
+                onCustomMinutes = { vm.setCustomMinutes(ytFull, it) },
+                onTopics = vm::setStudyTopics,
+            )
+        }
+        item {
             SectionLabel("EMERGENCY PASS")
             EmergencyBlock(
                 pass = state.settings.emergency,
@@ -151,7 +171,7 @@ private fun Header(state: AppState) {
         Column(Modifier.weight(1f)) {
             DotMatrixText("ARC", dot = 6.dp, gap = 2.5.dp)
             Spacer(Modifier.height(10.dp))
-            Text("FOCUS SHIELD // INSTAGRAM", style = ArcType.label, color = ArcColors.Muted)
+            Text("FOCUS SHIELD // INSTAGRAM + YOUTUBE", style = ArcType.label, color = ArcColors.Muted)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             SignalDot(on = state.serviceRunning)
@@ -289,6 +309,105 @@ private fun UsageLine(policy: SurfacePolicy, usedMillis: Long) {
         Text(text, style = ArcType.value, color = ArcColors.Muted, modifier = Modifier.weight(1f))
         if (limit != null) {
             DotProgress(fraction = usedMillis / (limit * 60_000f), count = 16)
+        }
+    }
+}
+
+@Composable
+private fun YouTubeBlock(
+    mode: YouTubeMode,
+    fullApp: SurfacePolicy,
+    usedMillis: Long,
+    topics: List<String>,
+    onMode: (YouTubeMode) -> Unit,
+    onLimit: (LimitMode) -> Unit,
+    onCustomMinutes: (Int) -> Unit,
+    onTopics: (List<String>) -> Unit,
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Column(Modifier.fillMaxWidth().border(1.dp, ArcColors.Border, shape).padding(16.dp)) {
+        DotMatrixText("YOUTUBE", dot = 2.2.dp, gap = 1.1.dp)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            when (mode) {
+                YouTubeMode.OFF -> "Not limited."
+                YouTubeMode.STUDY_ONLY ->
+                    "Shorts and the Home feed are covered. Search still works, and a video plays only if its " +
+                        "title or channel matches one of your study topics."
+                YouTubeMode.WHOLE_APP -> "The whole app is covered: right away, or once today's time runs out."
+            },
+            style = ArcType.body,
+            color = ArcColors.Muted,
+        )
+        Spacer(Modifier.height(14.dp))
+        ChoiceChips(
+            options = listOf(YouTubeMode.OFF to "OFF", YouTubeMode.STUDY_ONLY to "STUDY ONLY", YouTubeMode.WHOLE_APP to "WHOLE APP"),
+            selected = mode,
+            onSelect = onMode,
+        )
+        when (mode) {
+            YouTubeMode.WHOLE_APP -> {
+                Spacer(Modifier.height(14.dp))
+                LimitChips(selected = fullApp.mode, customMinutes = fullApp.customMinutes, onSelect = onLimit)
+                if (fullApp.mode == LimitMode.CUSTOM) {
+                    Spacer(Modifier.height(12.dp))
+                    ArcSlider(
+                        value = fullApp.customMinutes,
+                        range = SurfacePolicy.MIN_CUSTOM_MINUTES..SurfacePolicy.MAX_CUSTOM_MINUTES,
+                        step = 5,
+                        onCommit = onCustomMinutes,
+                        label = { "DAILY LIMIT // ${formatMinutes(it)}" },
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                UsageLine(fullApp, usedMillis)
+            }
+            YouTubeMode.STUDY_ONLY -> {
+                Spacer(Modifier.height(16.dp))
+                StudyTopicsEditor(topics, onTopics)
+            }
+            YouTubeMode.OFF -> Unit
+        }
+    }
+}
+
+@Composable
+private fun StudyTopicsEditor(topics: List<String>, onSave: (List<String>) -> Unit) {
+    var text by remember(topics) { mutableStateOf(topics.joinToString(", ")) }
+    val dirty = text != topics.joinToString(", ")
+    Text("STUDY TOPICS", style = ArcType.label, color = ArcColors.Ink)
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "Comma-separated words or phrases. A video counts as study if its title or channel contains one.",
+        style = ArcType.body,
+        color = ArcColors.Muted,
+    )
+    Spacer(Modifier.height(10.dp))
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        modifier = Modifier.fillMaxWidth(),
+        textStyle = ArcType.value.copy(color = ArcColors.Ink),
+        minLines = 3,
+        maxLines = 6,
+        shape = RoundedCornerShape(14.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = ArcColors.Ink,
+            unfocusedBorderColor = ArcColors.Border,
+            focusedTextColor = ArcColors.Ink,
+            unfocusedTextColor = ArcColors.Ink,
+            cursorColor = ArcColors.Ink,
+            focusedContainerColor = ArcColors.Base,
+            unfocusedContainerColor = ArcColors.Base,
+        ),
+    )
+    Spacer(Modifier.height(10.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("${topics.size} TOPICS", style = ArcType.value, color = ArcColors.Muted, modifier = Modifier.weight(1f))
+        OutlineAction("RESET", { onSave(StudySettings.DEFAULT_TOPICS) })
+        if (dirty) {
+            Spacer(Modifier.width(8.dp))
+            OutlineAction("SAVE", { onSave(text.split(',')) })
         }
     }
 }

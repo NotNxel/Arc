@@ -46,4 +46,8 @@ data class OverlaySpec(
     val fullBleed: Boolean,
     /** Accessibility window id of the target app window underneath. */
     val windowId: Int,
+    /** INLINE only: the scrolling area the card lives in (the inline layer's window). */
+    val viewport: Rect? = null,
+    /** `SystemClock.uptimeMillis()` when [bounds] were measured; older samples never win. */
+    val sampledAt: Long = 0L,
 )

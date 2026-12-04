@@ -1,6 +1,11 @@
 package com.arc.app.ui.card
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import com.arc.app.ui.theme.ArcColors
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -48,17 +53,28 @@ fun OverlayWindowContent(state: OverlayWindowState, env: OverlayEnvironment) {
         modifier = Modifier.fillMaxSize(),
         inset = if (inline) 6.dp else 10.dp,
         cornerRadius = if (inline) 14.dp else 28.dp,
-        reserveBottom = if (inline && modules.holdToPeek) 72.dp else 0.dp,
+        reserveBottom = 0.dp,
         emergency = emergency,
         onEmergency = env.onEmergency,
     )
 }
 
-/** The small touchable window that carries the hold-to-peek ring for an in-feed card. */
+/**
+ * The small touchable dock above Instagram's bottom bar that carries the hold-to-peek ring for
+ * in-feed cards (the cards themselves let touches through so the feed scrolls). It peeks the
+ * card that is most on screen.
+ */
 @Composable
-fun PeekHandleContent(state: OverlayWindowState, env: OverlayEnvironment) {
-    val spec by state.spec.collectAsState()
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        PeekRing(onPeek = { env.onPeek(spec) })
+fun PeekDockContent(onPeek: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clip(shape)
+            .background(ArcColors.Base.copy(alpha = 0.92f))
+            .border(1.dp, ArcColors.Border, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        PeekRing(onPeek = onPeek, ringSize = 36.dp)
     }
 }

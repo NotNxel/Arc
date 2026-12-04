@@ -10,8 +10,12 @@ import android.view.WindowManager
 import androidx.annotation.MainThread
 
 /**
- * Diffs the desired [OverlaySpec]s against the windows on screen: adds, updates in place, or
- * removes (immediately — a Reel that left the viewport loses its card on the same frame).
+ * Diffs the desired [OverlaySpec]s against what is on screen.
+ *
+ *  - SURFACE / BADGE specs get one window each (static; resized only when the surface changes).
+ *  - INLINE specs all go to the single [InlineLayer], which keeps cards glued to their Reels.
+ *
+ * Removal is immediate: a Reel that left the viewport loses its card on the same frame.
  * Main thread only.
  */
 @MainThread
@@ -22,25 +26,41 @@ class OverlayController(
 ) {
     private val owner = ServiceComposeOwner().apply { start() }
     private val windows = LinkedHashMap<String, OverlayWindow>()
+    private val inline = InlineLayer(context, wm, owner, env, { calibration }, ::onCalibrated)
     private val choreographer = Choreographer.getInstance()
     private var frameScheduled = false
+    private var keepFramesUntil = 0L
     private var calibration = Point(0, 0)
 
-    val isShowing: Boolean get() = windows.isNotEmpty()
+    /** Called on every display frame while frames are running (the service polls Reels here). */
+    var frameListener: ((Long) -> Unit)? = null
 
-    /** True if any visible window actually covers content (anything but the badge). */
-    val isCovering: Boolean get() = windows.values.any { it.state.spec.value.kind != OverlayKind.BADGE }
+    val isShowing: Boolean get() = windows.isNotEmpty() || !inline.isEmpty
 
-    /** Keys of the windows on screen right now. */
-    val visibleKeys: Set<String> get() = windows.keys.toSet()
+    /** True if any visible card actually covers content (anything but the badge). */
+    val isCovering: Boolean
+        get() = !inline.isEmpty || windows.values.any { it.state.spec.value.kind != OverlayKind.BADGE }
 
-    /** Specs currently on screen with their live (tracked) bounds, for backdrop sampling. */
-    fun liveRegions(filter: (FrostMode) -> Boolean): Map<String, Rect> =
-        windows.values.filter { filter(it.state.frost.value) }.associate { it.key to it.currentBounds }
+    /** Keys of the cards on screen right now. */
+    val visibleKeys: Set<String> get() = windows.keys + inline.keys
+
+    /** Keys of the in-feed cards on screen right now. */
+    val inlineKeys: Set<String> get() = inline.keys
+
+    /** Live on-screen rectangles of cards in [filter]'s frost mode, for backdrop sampling. */
+    fun liveRegions(filter: (FrostMode) -> Boolean): Map<String, Rect> {
+        val out = HashMap<String, Rect>()
+        windows.values.filter { filter(it.state.frost.value) }.forEach { out[it.key] = it.currentBounds }
+        inline.liveRegions().forEach { (key, rect) ->
+            if (!rect.isEmpty && inline.frostOf(key)?.let(filter) == true) out[key] = rect
+        }
+        return out
+    }
 
     fun render(specs: List<OverlaySpec>) {
         val now = SystemClock.uptimeMillis()
-        val wanted = specs.associateBy { it.key }
+        val (inlineSpecs, windowSpecs) = specs.partition { it.kind == OverlayKind.INLINE }
+        val wanted = windowSpecs.associateBy { it.key }
 
         val iterator = windows.entries.iterator()
         while (iterator.hasNext()) {
@@ -50,34 +70,42 @@ class OverlayController(
                 iterator.remove()
             }
         }
-        for (spec in specs) {
+        for (spec in windowSpecs) {
             val frost = frostFor(spec)
             val existing = windows[spec.key]
             if (existing != null) {
-                existing.update(spec, frost, now)
+                existing.update(spec, frost)
             } else {
-                val window = OverlayWindow(
-                    context = context,
-                    wm = wm,
-                    owner = owner,
-                    env = env,
-                    calibration = { calibration },
-                    onCalibrated = ::onCalibrated,
-                    initial = spec,
-                    initialFrost = frost,
-                )
+                val window = OverlayWindow(context, wm, owner, env, { calibration }, ::onCalibrated, spec, frost)
                 windows[spec.key] = window
-                window.show(now)
+                window.show()
             }
         }
-        env.setOverlaysVisible(windows.isNotEmpty())
-        if (windows.isNotEmpty()) scheduleFrame()
+        inline.sync(inlineSpecs, ::frostFor, now)
+
+        env.setOverlaysVisible(isShowing)
         pruneBackdrops()
+        if (!inline.isEmpty) scheduleFrame()
+    }
+
+    /** Fresh per-frame Reel bounds from the poller. Null = that Reel left the screen. */
+    fun inlineSamples(samples: Map<String, Rect?>, at: Long) {
+        for ((key, rect) in samples) {
+            if (rect == null) inline.remove(key) else inline.sample(key, rect, at)
+        }
+        if (inline.isEmpty) env.setOverlaysVisible(isShowing)
+    }
+
+    /** Keep the frame loop (and so polling) running until [until] (uptime ms). */
+    fun keepFramesUntil(until: Long) {
+        if (until > keepFramesUntil) keepFramesUntil = until
+        if (!inline.isEmpty) scheduleFrame()
     }
 
     fun clear() {
         windows.values.forEach(OverlayWindow::dismiss)
         windows.clear()
+        inline.clear()
         env.setOverlaysVisible(false)
         env.backdrops.value = emptyMap()
     }
@@ -89,10 +117,11 @@ class OverlayController(
         owner.destroy()
     }
 
-    /** Display geometry changed (rotation, fold): measure the offset again on the next window. */
+    /** Display geometry changed (rotation, fold): measure the offset again. */
     fun resetCalibration() {
         calibration = Point(0, 0)
         windows.values.forEach(OverlayWindow::recalibrate)
+        inline.recalibrate()
     }
 
     private fun frostFor(spec: OverlaySpec): FrostMode {
@@ -105,12 +134,14 @@ class OverlayController(
     private fun onCalibrated(offset: Point) {
         calibration = offset
         windows.values.forEach(OverlayWindow::recalibrate)
+        inline.recalibrate()
     }
 
     private fun pruneBackdrops() {
         val current = env.backdrops.value
         if (current.isEmpty()) return
-        val kept = current.filterKeys(windows::containsKey)
+        val live = visibleKeys
+        val kept = current.filterKeys(live::contains)
         if (kept.size != current.size) env.backdrops.value = kept
     }
 
@@ -123,8 +154,8 @@ class OverlayController(
     private val frameCallback = Choreographer.FrameCallback {
         frameScheduled = false
         val now = SystemClock.uptimeMillis()
-        var moving = false
-        for (window in windows.values) moving = window.onFrame(now) or moving
-        if (moving) scheduleFrame()
+        frameListener?.invoke(now)
+        val moving = inline.onFrame(now)
+        if (!inline.isEmpty && (moving || now < keepFramesUntil)) scheduleFrame()
     }
 }

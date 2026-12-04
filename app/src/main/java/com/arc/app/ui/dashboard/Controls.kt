@@ -106,6 +106,40 @@ fun LimitChips(selected: LimitMode, customMinutes: Int, onSelect: (LimitMode) ->
     }
 }
 
+/** Generic pill chips, equal widths. Selected = inverted. */
+@Composable
+fun <T> ChoiceChips(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { (value, label) ->
+            val isSelected = value == selected
+            val shape = RoundedCornerShape(50)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
+                    .clip(shape)
+                    .background(if (isSelected) ArcColors.Ink else ArcColors.Base)
+                    .border(1.dp, if (isSelected) ArcColors.Ink else ArcColors.Border, shape)
+                    .clickable { onSelect(value) }
+                    .semantics {
+                        role = Role.RadioButton
+                        this.selected = isSelected
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = ArcType.label.copy(fontSize = 10.5.sp, letterSpacing = 0.8.sp),
+                    color = if (isSelected) ArcColors.Base else ArcColors.Muted,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
 /**
  * Monochrome slider that only reports the final value ([onCommit]) so dragging doesn't write
  * to storage on every frame. [label] renders the live value while dragging.

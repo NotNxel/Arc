@@ -7,25 +7,21 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Log
 import android.view.Gravity
-import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.arc.app.ui.card.OverlayWindowContent
-import com.arc.app.ui.card.PeekHandleContent
 import kotlin.math.abs
 
 /**
- * One TYPE_ACCESSIBILITY_OVERLAY window hosting the ARC card.
+ * One TYPE_ACCESSIBILITY_OVERLAY window hosting a SURFACE card (or the emergency BADGE).
+ * In-feed cards don't use this; see [InlineLayer].
  *
- * Coordinates: windows use gravity TOP|START with FLAG_LAYOUT_IN_SCREEN + FLAG_LAYOUT_NO_LIMITS,
- * cutout mode ALWAYS and no inset fitting, so (x, y) should equal the screen coordinates that
+ * Coordinates: gravity TOP|START with FLAG_LAYOUT_IN_SCREEN + FLAG_LAYOUT_NO_LIMITS, cutout
+ * mode ALWAYS and no inset fitting, so (x, y) should equal the screen coordinates that
  * `AccessibilityNodeInfo.getBoundsInScreen()` reports. Some OEM builds still shift overlay
- * windows; the first window measures the real offset once and [calibration] corrects all of them.
- *
- * INLINE windows are FLAG_NOT_TOUCHABLE so the feed keeps scrolling under a covered Reel. Their
- * hold-to-peek ring therefore lives in a second, small, touchable window ([PeekHandle]).
+ * windows; the first window measures the real offset once and [calibration] corrects all.
  */
 internal class OverlayWindow(
     private val context: Context,
@@ -41,21 +37,20 @@ internal class OverlayWindow(
     val state = OverlayWindowState(initial, initialFrost)
 
     private val density = context.resources.displayMetrics.density
-    private val tracker = RegionTracker(predict = initial.kind == OverlayKind.INLINE)
-    private val drawRect = Rect()
-    private val params = baseParams("ARC ${initial.kind}").apply { flags = flagsFor(initial, initialFrost) }
-    private val view: ComposeView = composeView { OverlayWindowContent(state, env) }
-    private var handle: PeekHandle? = null
+    private val bounds = Rect(initial.bounds)
+    private val params = baseParams().apply { flags = flagsFor(initial, initialFrost) }
+    private val view: ComposeView = ComposeView(context).apply {
+        owner.attach(this)
+        setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+        setContent { OverlayWindowContent(state, env) }
+    }
     private var attached = false
 
-    val currentBounds: Rect get() = Rect(drawRect)
+    val currentBounds: Rect get() = Rect(bounds)
 
-    fun show(now: Long) {
-        val spec = state.spec.value
-        tracker.reset(spec.bounds, now)
+    fun show() {
         applyBlurRadius(state.frost.value)
-        tracker.current(now, drawRect)
-        writeGeometry(drawRect)
+        writeGeometry()
         attached = try {
             wm.addView(view, params)
             true
@@ -64,14 +59,11 @@ internal class OverlayWindow(
             false
         }
         if (attached) measureCalibrationOnce()
-        syncHandle()
     }
 
-    fun update(spec: OverlaySpec, frost: FrostMode, now: Long) {
-        val previous = state.spec.value
+    fun update(spec: OverlaySpec, frost: FrostMode) {
         state.spec.value = spec
         state.frost.value = frost
-        if (spec.bounds != previous.bounds) tracker.push(spec.bounds, now)
         var dirty = false
         val newFlags = flagsFor(spec, frost)
         if (newFlags != params.flags) {
@@ -79,46 +71,32 @@ internal class OverlayWindow(
             dirty = true
         }
         dirty = applyBlurRadius(frost) or dirty
-        tracker.current(now, drawRect)
-        dirty = writeGeometry(drawRect) or dirty
+        if (spec.bounds != bounds) {
+            bounds.set(spec.bounds)
+        }
+        dirty = writeGeometry() or dirty
         if (dirty) relayout()
-        syncHandle()
     }
 
-    /** Called every display frame while any window is moving. Returns true to keep ticking. */
-    fun onFrame(now: Long): Boolean {
-        tracker.current(now, drawRect)
-        if (writeGeometry(drawRect)) relayout()
-        handle?.follow(drawRect)
-        return tracker.isMoving(now)
-    }
-
-    /** Re-apply the global calibration after it was (re)measured. */
     fun recalibrate() {
-        if (writeGeometry(drawRect)) relayout()
-        handle?.follow(drawRect)
+        if (writeGeometry()) relayout()
     }
 
     fun dismiss() {
-        handle?.dismiss()
-        handle = null
-        if (attached) {
-            attached = false
-            try {
-                wm.removeViewImmediate(view)
-            } catch (_: RuntimeException) {
-            }
+        if (!attached) return
+        attached = false
+        try {
+            wm.removeViewImmediate(view)
+        } catch (_: RuntimeException) {
         }
     }
 
-    // ---- geometry -----------------------------------------------------------------------------
-
-    private fun writeGeometry(r: Rect): Boolean {
+    private fun writeGeometry(): Boolean {
         val c = calibration()
-        val x = r.left - c.x
-        val y = r.top - c.y
-        val w = r.width().coerceAtLeast(1)
-        val h = r.height().coerceAtLeast(1)
+        val x = bounds.left - c.x
+        val y = bounds.top - c.y
+        val w = bounds.width().coerceAtLeast(1)
+        val h = bounds.height().coerceAtLeast(1)
         if (params.x == x && params.y == y && params.width == w && params.height == h) return false
         params.x = x
         params.y = y
@@ -150,8 +128,6 @@ internal class OverlayWindow(
         })
     }
 
-    // ---- flags --------------------------------------------------------------------------------
-
     private fun flagsFor(spec: OverlaySpec, frost: FrostMode): Int {
         var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -170,7 +146,7 @@ internal class OverlayWindow(
         return true
     }
 
-    private fun baseParams(title: String) = WindowManager.LayoutParams(
+    private fun baseParams() = WindowManager.LayoutParams(
         1,
         1,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -179,7 +155,7 @@ internal class OverlayWindow(
     ).apply {
         gravity = Gravity.TOP or Gravity.START
         windowAnimations = 0
-        setTitle(title)
+        setTitle("ARC $key")
         if (Build.VERSION.SDK_INT >= 30) {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             fitInsetsTypes = 0
@@ -188,92 +164,9 @@ internal class OverlayWindow(
         }
     }
 
-    private fun composeView(content: @androidx.compose.runtime.Composable () -> Unit): ComposeView =
-        ComposeView(context).apply {
-            owner.attach(this)
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-            setContent(content)
-        }
-
-    // ---- hold-to-peek handle for INLINE cards -------------------------------------------------
-
-    private fun syncHandle() {
-        val spec = state.spec.value
-        val wanted = attached &&
-            spec.kind == OverlayKind.INLINE &&
-            env.modules.value.holdToPeek &&
-            drawRect.height() >= dp(HANDLE_MIN_REGION_H_DP) &&
-            drawRect.width() >= dp(HANDLE_W_DP + 24)
-        when {
-            wanted && handle == null -> handle = PeekHandle().also { it.show(drawRect) }
-            !wanted && handle != null -> {
-                handle?.dismiss()
-                handle = null
-            }
-            else -> handle?.follow(drawRect)
-        }
-    }
-
-    private fun dp(v: Int) = (v * density).toInt()
-
-    private inner class PeekHandle {
-        private val p = baseParams("ARC peek").apply {
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-            width = dp(HANDLE_W_DP)
-            height = dp(HANDLE_H_DP)
-        }
-        private val v: View = composeView { PeekHandleContent(state, env) }
-        private var added = false
-
-        fun show(region: Rect) {
-            place(region)
-            added = try {
-                wm.addView(v, p)
-                true
-            } catch (_: RuntimeException) {
-                false
-            }
-        }
-
-        fun follow(region: Rect) {
-            if (added && place(region)) {
-                try {
-                    wm.updateViewLayout(v, p)
-                } catch (_: RuntimeException) {
-                }
-            }
-        }
-
-        fun dismiss() {
-            if (!added) return
-            added = false
-            try {
-                wm.removeViewImmediate(v)
-            } catch (_: RuntimeException) {
-            }
-        }
-
-        private fun place(region: Rect): Boolean {
-            val c = calibration()
-            val x = region.centerX() - p.width / 2 - c.x
-            val y = region.bottom - p.height - dp(HANDLE_MARGIN_DP) - c.y
-            if (x == p.x && y == p.y) return false
-            p.x = x
-            p.y = y
-            return true
-        }
-    }
-
     private companion object {
         const val TAG = "ARC/Overlay"
         const val MAX_CALIBRATION_PX = 400
         const val BLUR_BEHIND_DP = 28
-        const val HANDLE_W_DP = 172
-        const val HANDLE_H_DP = 84
-        const val HANDLE_MARGIN_DP = 10
-        const val HANDLE_MIN_REGION_H_DP = 230
     }
 }

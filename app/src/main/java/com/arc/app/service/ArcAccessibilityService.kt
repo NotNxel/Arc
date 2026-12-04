@@ -78,6 +78,7 @@ class ArcAccessibilityService : AccessibilityService() {
     private lateinit var overlays: OverlayController
     private lateinit var meter: UsageMeter
     private lateinit var silencer: MediaSilencer
+    private lateinit var poller: InlinePoller
     private lateinit var power: PowerManager
     private lateinit var keyguard: KeyguardManager
     private var backdrops: BackdropSampler? = null
@@ -131,6 +132,8 @@ class ArcAccessibilityService : AccessibilityService() {
             onEmergency = { graph.appScope.launch { graph.repository.startEmergency() } }
         }
         overlays = OverlayController(this, wm, env)
+        poller = InlinePoller(::onInlineSamples)
+        overlays.frameListener = { now -> poller.poll(now) }
         meter = UsageMeter(graph.repository, graph.appScope, graph.liveTelemetry, SystemClock.elapsedRealtime())
         if (Build.VERSION.SDK_INT >= 34) {
             backdrops = BackdropSampler(this) { crops -> env.backdrops.value = env.backdrops.value + crops }
@@ -183,6 +186,8 @@ class ArcAccessibilityService : AccessibilityService() {
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> if (fromTarget) {
                 lastScrollAt = SystemClock.uptimeMillis()
+                // Follow the covered Reels at display rate for as long as the feed moves.
+                overlays.keepFramesUntil(lastScrollAt + KEEP_FRAMES_MS)
                 if (peek.onScroll(lastScrollAt)) render()
                 pendingTrack = true
                 wake.trySend(Unit)
@@ -224,6 +229,7 @@ class ArcAccessibilityService : AccessibilityService() {
             } catch (_: IllegalArgumentException) {
             }
             overlays.destroy()
+            poller.shutdown()
             backdrops?.shutdown()
             scope.cancel()
             scanDispatcher.close()
@@ -347,7 +353,9 @@ class ArcAccessibilityService : AccessibilityService() {
         if (BuildConfig.DEBUG) {
             Log.d(SCAN_TAG, "$label ${SystemClock.uptimeMillis() - started}ms ${detection.debugLabel}")
         }
-        return ScanResult.OnTarget(TargetScan(engine.target, ctx.windowId, bounds, ctx.safeArea, detection))
+        return ScanResult.OnTarget(
+            TargetScan(engine.target, ctx.windowId, bounds, ctx.safeArea, detection, scannedAt = SystemClock.uptimeMillis()),
+        )
     }
 
     private fun apply(result: ScanResult) {
@@ -378,6 +386,7 @@ class ArcAccessibilityService : AccessibilityService() {
         peek.clear()
         meter.onForeground(null, SystemClock.elapsedRealtime())
         overlays.clear()
+        poller.track(emptyMap())
         lastShownKeys = emptySet()
         silencer.update(silence = false, newCardAppeared = false)
     }
@@ -401,10 +410,33 @@ class ArcAccessibilityService : AccessibilityService() {
         )
         overlays.render(specs)
 
+        // Poll exactly the Reels that have a card.
+        val shownInline = overlays.inlineKeys
+        poller.track(
+            scan.detection.inline
+                .filter { it.key in shownInline }
+                .mapNotNull { region -> region.node?.let { region.key to it } }
+                .toMap(),
+        )
+
         val keys = overlays.visibleKeys
         val newCard = (keys - lastShownKeys).any { it != BlockPolicy.BADGE_KEY }
         lastShownKeys = keys
         silencer.update(silence = settings.modules.silenceMedia && overlays.isCovering, newCardAppeared = newCard)
+    }
+
+    /** Per-frame Reel positions from [InlinePoller]. */
+    private fun onInlineSamples(samples: Map<String, Rect?>, at: Long) {
+        if (!connected) return
+        overlays.inlineSamples(samples, at)
+        val gone = samples.filterValues { it == null }.keys
+        val scan = current ?: return
+        if (gone.isNotEmpty()) {
+            // Drop Reels that left the screen from the current picture so the next render
+            // doesn't bring their cards back before the next scan.
+            current = scan.copy(detection = scan.detection.copy(inline = scan.detection.inline.filterNot { it.key in gone }))
+            render()
+        }
     }
 
     private fun badgeBounds(safe: Rect): Rect {
@@ -473,6 +505,7 @@ class ArcAccessibilityService : AccessibilityService() {
         const val CONTENT_KEYS_INTERVAL_MS = 600L
         const val SETTLE_MS = 260L
         const val SCROLL_ACTIVE_MS = 250L
+        const val KEEP_FRAMES_MS = 500L
         const val TICK_MS = 1_000L
         const val SAFETY_SCAN_MS = 3_000L
         const val BADGE_W_DP = 214

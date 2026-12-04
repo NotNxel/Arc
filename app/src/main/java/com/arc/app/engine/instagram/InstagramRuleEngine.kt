@@ -173,7 +173,12 @@ class InstagramRuleEngine : TargetAppRuleEngine {
         val kept = ArrayList<InlineRegion>(candidates.size)
         for ((node, r) in candidates) {
             if (kept.any { it.bounds.contains(r) }) continue
-            kept += InlineRegion(key = "ig:${window.windowId}:${node.hashCode()}", surface = Surface.SHORT_VIDEO, bounds = r)
+            kept += InlineRegion(
+                key = "ig:${window.windowId}:${node.hashCode()}",
+                surface = Surface.SHORT_VIDEO,
+                bounds = r,
+                node = node,
+            )
         }
         return kept
     }

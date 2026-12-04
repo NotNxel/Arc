@@ -65,6 +65,8 @@ class WindowContext(
  *   reused by [TargetAppRuleEngine.track]).
  * @property trackIds Ids that produced [inline] regions, so [TargetAppRuleEngine.track] only
  *   looks those up (engine-internal).
+ * @property watchText On a video's watch page: the title/channel text the engine could read,
+ *   lower-cased, for the Study-only check. Null when not on a watch page or unreadable.
  */
 data class Detection(
     val primary: Surface?,
@@ -77,6 +79,7 @@ data class Detection(
     val signature: String = "",
     val feedViewport: Rect? = null,
     val trackIds: List<String> = emptyList(),
+    val watchText: String? = null,
 ) {
     /** Surfaces whose daily timers should run while this detection holds. */
     val activeSurfaces: Set<Surface>
@@ -91,9 +94,14 @@ data class Detection(
     }
 }
 
-/** A short-video media rectangle inside a feed. [key] is stable while the view stays on screen. */
+/**
+ * A short-video media rectangle inside a feed. [key] is stable while the view stays on screen.
+ * [node] is the live accessibility node, kept so the service can re-poll just its bounds every
+ * display frame while the feed scrolls (cheap `refresh()` instead of a new search).
+ */
 data class InlineRegion(
     val key: String,
     val surface: Surface,
     val bounds: Rect,
+    val node: AccessibilityNodeInfo? = null,
 )

@@ -1,13 +1,14 @@
 package com.arc.app.engine
 
 import com.arc.app.engine.instagram.InstagramRuleEngine
+import com.arc.app.engine.youtube.YouTubeRuleEngine
 
 /** Engines the service enforces. Keep in sync with `TargetCatalog.all`. */
 object TargetRegistry {
 
     val engines: List<TargetAppRuleEngine> = listOf(
         InstagramRuleEngine(),
-        // YouTubeShortsRuleEngine(),  // see engine/youtube/YouTubeShortsRuleEngine.kt
+        YouTubeRuleEngine(),
     )
 
     private val byPackage: Map<String, TargetAppRuleEngine> = engines.associateBy { it.target.packageName }
